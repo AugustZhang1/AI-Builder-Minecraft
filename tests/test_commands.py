@@ -356,6 +356,39 @@ def test_an_edit_goes_with_its_hologram(world, ai, say, selection):
     assert len(world.blocks) == len(selection) - 1
 
 
+def test_an_edit_whose_hologram_failed_is_not_placed(world, ai, say, selection, monkeypatch):
+    ai.answers = [GOLD, EDIT]
+    say("!design a cube")
+    say("!designstop")
+    for corner in (1, 2):
+        world.pos = (98.5 + 2 * corner, float(GROUND + 1), 50.5)
+        say(f"!pos{corner}")
+    summon = World._summon
+    monkeypatch.setattr(World, "_summon", lambda self, body: "" if self.entities else summon(self, body))
+    world.fail = "minecraft:air"  # the marker of the block that goes
+    monkeypatch.setattr(placing.ghost, "summon_commands", lambda *a, f=placing.ghost.summon_commands: [*f(*a), "x minecraft:air"])
+    assert "Edit failed" in say("!edit a gold corner")[-1]
+    world.fail = ""
+    assert "hologram of that edit failed" in say("!place")[-1] and world.blocks == selection
+    say("!designstop")
+    assert not world.entities
+
+
+def test_a_stopped_fix_takes_the_place_of_an_edit(world, ai, say, selection, monkeypatch):
+    ai.answers = [HOUSE, EDIT, GOLD]
+    say("!design a house")
+    say("!designstop")
+    for corner in (1, 2):
+        world.pos = (98.5 + 2 * corner, float(GROUND + 1), 50.5)
+        say(f"!pos{corner}")
+    say("!edit a gold corner")
+    make = pipeline.build_design
+    monkeypatch.setattr(pipeline, "build_design", lambda *a: (make(*a), state.STOP.set())[0])
+    assert "Stopped. Type !place" in say("!designfix a gold cube instead")[-1] and not world.entities
+    say("!place")
+    assert sum(b == "minecraft:gold_block" for b in world.blocks.values()) == 125
+
+
 # ---- Statues ----
 
 

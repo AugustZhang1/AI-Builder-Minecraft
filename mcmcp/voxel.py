@@ -18,7 +18,7 @@ Three rules on top of "the centre is inside" keep what the design asks for:
 from __future__ import annotations
 
 import numpy as np
-from scipy import ndimage
+from scipy import ndimage, sparse
 
 NUDGE = 1e-3         # how far the sample points sit from the exact centres, so that no face goes through them
 NUB = 0.4            # a surface that touches a centre must also reach this far to both sides, or it is a nub
@@ -195,10 +195,35 @@ def _drop_nubs(solid: np.ndarray, tris: np.ndarray, cols: Columns, samples: tupl
 def lost_cells(tris: np.ndarray, solid: np.ndarray, lo: np.ndarray, mid: np.ndarray,
                min_thick: float = MIN_THICK) -> np.ndarray:
     """Cells to add to solid (from solid_cells) for walls, plates and rods that pass between the cell
-    centres. Lines at quarter blocks run through the mesh along all three axes; a stretch of it that is
-    min_thick to MAX_LOST long and has no solid cell on its way is lost, and the cell with most of it is kept.
-    Only whole features and the gaps in them count: the edges of a solid shape also give short stretches,
-    but those cells all touch the same blocks of the shape."""
+    centres. Only whole features and the gaps in them count: the edges of a solid shape also have cells
+    that are partly full, but those all touch the shape's own blocks."""
+    cells = _between_centres(tris, solid, lo, mid, min_thick)
+    if not cells.any() or not solid.any():
+        return cells
+    groups, touches, joins = _groups(cells, solid)
+    keep = cells & ~touches[groups]
+    if joins.any():
+        # Two pieces of one body, like a slanted rod that passes some of the centres, are joined; two
+        # bodies close together, like the pillars of a colonnade, are not.
+        spots = np.argwhere(joins[groups]) + lo
+        for body in _bodies(tris):
+            a, b = np.floor(body.min(axis=(0, 1))).astype(int), np.ceil(body.max(axis=(0, 1))).astype(int)
+            a, b = np.maximum(a, lo), np.minimum(np.maximum(b, a + 1), lo + solid.shape)
+            if not np.all((spots >= a) & (spots < b), axis=1).any():
+                continue
+            own = solid_cells(body, a, b, mid)
+            cells = _between_centres(body, own, a, mid, min_thick)
+            if cells.any() and own.any():
+                groups, _, joins = _groups(cells, own)
+                keep[tuple(slice(i, j) for i, j in zip(a - lo, b - lo))] |= joins[groups]
+    return keep & ~solid
+
+
+def _between_centres(tris: np.ndarray, solid: np.ndarray, lo: np.ndarray, mid: np.ndarray,
+                     min_thick: float) -> np.ndarray:
+    """The cells that hold a part of the mesh between the cell centres. Lines at quarter blocks run through
+    it along all three axes; a stretch of it that is min_thick to MAX_LOST long and has no solid cell on
+    its way gives one cell, the one with most of it."""
     shape = np.array(solid.shape)
     keep = np.zeros(solid.shape, dtype=bool)
     dropped = np.zeros(solid.shape, dtype=bool)
@@ -228,19 +253,32 @@ def lost_cells(tris: np.ndarray, solid: np.ndarray, lo: np.ndarray, mid: np.ndar
             for value, chosen, mask in ((pick, slice(None), keep), (first, first != pick, dropped), (last, last != pick, dropped)):
                 cell[:, axis] = value
                 mask[tuple(cell[chosen].T)] = True
-    keep &= ~dropped & ~solid
-    if keep.any() and solid.any():
-        # Only the groups with a cell that stands clear of the part's own blocks, and those that join two
-        # pieces of it (a slanted rod passes some of the centres).
-        labels, n = ndimage.label(keep, structure=FULL)
-        pieces, _ = ndimage.label(solid, structure=FULL)
-        highest = ndimage.maximum_filter(pieces, footprint=FULL)
-        lowest = ndimage.minimum_filter(np.where(solid, pieces, np.iinfo(pieces.dtype).max), footprint=FULL)
-        group = labels[keep]
-        high, low = np.zeros(n + 1, dtype=np.int64), np.full(n + 1, np.iinfo(np.int64).max)
-        np.maximum.at(high, group, highest[keep])
-        np.minimum.at(low, group, lowest[keep])
-        whole = (high > 0) & (low < high)
-        whole[group[highest[keep] == 0]] = True
-        keep = keep & whole[labels]
-    return keep
+    return keep & ~dropped & ~solid
+
+
+def _groups(cells: np.ndarray, solid: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """The groups of touching cells: their numbers as a grid (0 = none), and for each number whether all
+    its cells touch the solid ones, and whether it joins two separate pieces of those."""
+    groups, n = ndimage.label(cells, structure=FULL)
+    pieces, _ = ndimage.label(solid, structure=FULL)
+    group = groups[cells]
+    highest = ndimage.maximum_filter(pieces, footprint=FULL)[cells]
+    lowest = ndimage.minimum_filter(np.where(solid, pieces, np.iinfo(pieces.dtype).max), footprint=FULL)[cells]
+    high, low = np.zeros(n + 1, dtype=pieces.dtype), np.full(n + 1, np.iinfo(pieces.dtype).max)
+    np.maximum.at(high, group, highest)
+    np.minimum.at(low, group, lowest)
+    touches = np.ones(n + 1, dtype=bool)
+    touches[group[highest == 0]] = False
+    return groups, touches, (high > 0) & (low < high)
+
+
+def _bodies(tris: np.ndarray) -> list[np.ndarray]:
+    """The triangles of each body: those that hang together by shared corners."""
+    corners = np.ascontiguousarray(tris.reshape(-1, 3) + 0.0)  # + 0.0: -0.0 is 0.0 too
+    _, ids = np.unique(corners.view([("", corners.dtype)] * 3).ravel(), return_inverse=True)
+    ids = ids.reshape(-1, 3)
+    edges = np.concatenate([ids[:, :2], ids[:, 1:]])
+    links = sparse.coo_matrix((np.ones(len(edges), dtype=bool), (edges[:, 0], edges[:, 1])), shape=(ids.max() + 1,) * 2)
+    body = sparse.csgraph.connected_components(links, directed=False)[1][ids[:, 0]]
+    order = np.argsort(body, kind="stable")
+    return np.split(tris[order], np.flatnonzero(np.diff(body[order])) + 1)

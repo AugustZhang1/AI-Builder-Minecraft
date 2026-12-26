@@ -18,8 +18,16 @@ class PixelArtError(Exception):
 def _steps(arr: np.ndarray) -> list[np.ndarray]:
     """How much the brightness and opacity change from each row to the next, and from each column to the
     next. Not the colour itself: JPEG often stores that in cells of 2 pixels, also for a photo."""
-    light = np.stack([arr[..., :3] @ np.array([0.299, 0.587, 0.114]), arr[..., 3]], axis=2)
-    return [np.abs(np.diff(light, axis=axis)).sum(axis=(1 - axis, 2)) for axis in (0, 1)]
+    steps = [np.zeros(arr.shape[axis] - 1) for axis in (0, 1)]
+    light = np.zeros(arr.shape[:2], dtype=np.float32)
+    for channel, weight in enumerate((0.299, 0.587, 0.114)):
+        light += arr[..., channel] * np.float32(weight)
+    for plane in (light, arr[..., 3].astype(np.float32)):
+        for axis in (0, 1):
+            # A strip at a time: a photo from a phone would take a lot of memory.
+            for strip in np.array_split(plane, max(1, plane.shape[1 - axis] // 256), axis=1 - axis):
+                steps[axis] += np.abs(np.diff(strip, axis=axis)).sum(axis=1 - axis)
+    return steps
 
 
 def _steps_at_borders(steps: np.ndarray, k: int) -> bool:

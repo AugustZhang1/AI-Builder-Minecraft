@@ -265,6 +265,13 @@ def clear_preview(rcon: Rcon, player: str) -> None:
     PREVIEWS.pop(key, None)  # only now: if a command failed, the record stays for a later retry
 
 
+def clear_edit(rcon: Rcon, player: str) -> None:
+    """Removes the player's hologram if it shows an !edit, so that !place means their design again."""
+    shown = PREVIEWS.get(player_key(player))
+    if shown is not None and shown.edit is not None:
+        clear_preview(rcon, player)
+
+
 def show_hologram(
     rcon: Rcon,
     player: str,
@@ -282,12 +289,14 @@ def show_hologram(
     k, boxes = ghost.ghost_boxes(grid, config.GHOST_MAX_ENTITIES)
     pacer = Pacer()
     shown = 0
+    whole = False
     try:
         for cmd in ghost.summon_commands(boxes, palette, grid.shape[0], origin, facing, dim, player, inflate):
             shown += "Summoned" in rcon.command(cmd)
             pacer.wait(1)
+        whole = True
     finally:  # also after an error, so that what is there can be removed again
-        PREVIEWS[player_key(player)] = Preview(origin, facing, dim, grid.shape, shown, edit)
+        PREVIEWS[player_key(player)] = Preview(origin, facing, dim, grid.shape, shown, edit, whole)
     return k, shown < len(boxes)
 
 

@@ -106,13 +106,18 @@ def test_round_poles_of_every_width_stay():
         assert lying.any(axis=(0, 2)).sum() == 20, tenths
 
 
-def test_slanted_rods_have_no_gaps():
+def test_slanted_rods_have_hardly_any_gaps():
     rng = np.random.default_rng(3)
     for thick in (1.4, 1.7, 2):
         for _ in range(12):
             grid = build.voxelize({"rod": rod(thick, (0, *rng.uniform(0, 3, 2)))}, {"rod": "minecraft:stone"}, 1.0)[0]
             pieces = ndimage.label(grid, structure=np.ones((3, 3, 3)))[1]
             assert pieces == 1 and max(grid.shape) >= 11, thick
+    broken = 0
+    for _ in range(24):
+        grid = build.voxelize({"rod": rod(1.2, (0, *rng.uniform(0, 3, 2)))}, {"rod": "minecraft:stone"}, 1.0)[0]
+        broken += ndimage.label(grid, structure=np.ones((3, 3, 3)))[1] > 1
+    assert broken <= 1
     for sections in (12, 16):
         grid, _ = blocks_of(rod(1, (0, np.pi / 4, 0), sections=sections))
         assert grid.any(axis=(0, 1)).all() and grid.shape[2] >= 13
@@ -135,3 +140,18 @@ def test_an_open_mesh_does_not_run_over():
     for i in range(len(box)):
         grid, _ = blocks_of(np.delete(box, i, axis=0), cuboid(-5, 0, 0, -1, 10, 20))
         assert not grid[5:, :, 10:].any() and grid[5:, :, :10].sum() <= sealed.sum()
+
+
+def test_things_close_together_stay_apart():
+    """Round shapes a little over a block apart are not joined."""
+    for radius, gap in ((2.3, 1.4), (4.3, 1.4), (3, 1.1)):
+        pillar = np.array(trimesh.creation.cylinder(radius, 20, sections=48).triangles) + (0, 0, 10)
+        grid, _ = blocks_of(np.concatenate([pillar + (i * (2 * radius + gap), 0, 0) for i in range(5)]))
+        assert ndimage.label(grid)[1] == 5
+    balls = [np.array(trimesh.creation.icosphere(3, 4).triangles) + (0, 0, 4 + 9.2 * i) for i in range(3)]
+    assert ndimage.label(blocks_of(np.concatenate(balls))[0] > 0, structure=np.ones((3, 3, 3)))[1] == 3
+
+
+def test_a_pole_of_the_same_part_stays_too():
+    grid, _ = blocks_of(np.concatenate([cuboid(-10, -10, 0, 10, 10, 2), rod(1.2, at=(0, 0, 2))]))
+    assert grid.shape[2] == 22 and (grid[:, :, 3:].sum(axis=(0, 1)) == 1).all()

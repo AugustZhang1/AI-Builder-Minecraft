@@ -78,8 +78,9 @@ def surface_colours(mesh: trimesh.Trimesh, tri: np.ndarray, bary: np.ndarray) ->
         least = 255 * (0.5 if cutoff is None else float(cutoff))
     else:  # glass and veils are built too, only what is hardly there isn't
         least = MIN_ALPHA if mode == "BLEND" else 0
+    alpha = rgba[:, 3] * (1.0 if factor is None or len(factor) < 4 else factor[3] / 255)
     rgba = rgba.copy()
-    rgba[:, 3] = np.where(rgba[:, 3] >= least, 255, 0)
+    rgba[:, 3] = np.where(alpha >= least, 255, 0)
     return rgba
 
 
@@ -249,7 +250,7 @@ def _render(
     pz = z1 - (rows.ravel() + 0.5) / ppb
 
     for part in parts:
-        if not _has_color(part) or len(part.faces) == 0:
+        if len(part.faces) == 0:
             continue
         lo, hi = part.bounds
         idx = np.nonzero((px >= lo[0]) & (px <= hi[0]) & (pz >= lo[2]) & (pz <= hi[2]))[0]
@@ -260,7 +261,8 @@ def _render(
         locs, ray_i, tri = part.ray.intersects_location(origins, dirs, multiple_hits=False)
         if len(ray_i) == 0:
             continue
-        rgb = surface_colours(part, tri, trimesh.triangles.points_to_barycentric(part.triangles[tri], locs))[:, :3]
+        rgba = surface_colours(part, tri, trimesh.triangles.points_to_barycentric(part.triangles[tri], locs))
+        rgb = np.full((len(tri), 3), 255, np.uint8) if rgba is None else rgba[:, :3]
         r = rows.ravel()[idx[ray_i]]
         c = cols.ravel()[idx[ray_i]]
         front = locs[:, 1] < depth[r, c]

@@ -24,6 +24,7 @@ class Preview(NamedTuple):
     shape: tuple[int, int, int]  # the design grid's shape
     count: int                   # entities summoned
     edit: PendingEdit | None = None  # the !edit it shows, which lives only as long as its hologram
+    whole: bool = True           # False if an error came while it was summoned
 
 
 class Source(NamedTuple):

@@ -174,8 +174,11 @@ def run_edit_place(rcon: Rcon, player: str) -> None:
     try:
         shown = PREVIEWS.get(player_key(player))
         edit = shown.edit if shown is not None else None
-        if edit is None:
+        if shown is None or edit is None:
             send_message(rcon, player, "No edit to place. Use !edit first.")
+            return
+        if not shown.whole:
+            send_message(rcon, player, "The hologram of that edit failed. Use !edit again, or !designstop to remove it.")
             return
         edit_undo.save(player, edit_undo.Undo(edit.dim, edit.box, edit.grid, edit.palette, edit.changed))
         clear_preview(rcon, player)

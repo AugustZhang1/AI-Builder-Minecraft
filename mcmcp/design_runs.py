@@ -10,7 +10,7 @@ from . import animate, build, config, interior, llm, pipeline, preview, saves
 from .chat import error_line, send_message
 from .errors import LlmStopped
 from .images import load_image_png
-from .placing import clear_preview, design_preview, misfit, place_design, show_preview
+from .placing import clear_edit, clear_preview, design_preview, misfit, place_design, show_preview
 from .rcon import Rcon
 from .replies import Reply
 from .settings import get_animate, get_best, get_provider, get_review
@@ -162,6 +162,7 @@ def run_fix(rcon: Rcon, player: str, changes: str) -> None:
         LAST_SOURCES[key] = src._replace(dir=out_dir)
         if STOP.is_set():
             LAST_DESIGNS[key] = built.design
+            clear_edit(rcon, player)
             send("Stopped. Type !place to build it.")
             return
         _show_again(rcon, player, built.design)

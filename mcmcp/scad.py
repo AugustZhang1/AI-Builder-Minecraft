@@ -19,7 +19,7 @@ logger = logging.getLogger("mcmcp")
 Meshes = dict[str, np.ndarray]  # part -> its triangles, float array (n, 3, 3)
 
 FORBIDDEN_RE = re.compile(r"\b(?:import\s*\(|include[\s>]*<|use[\s>]*<|surface\s*\()")
-STRING_OR_COMMENT_RE = re.compile(r'"(?:\\.|[^"\\])*"|//[^\n]*|/\*[\s\S]*?\*/')
+STRING_OR_COMMENT_RE = re.compile(r'"(?:\\[\s\S]|[^"\\])*(?:"|\\?\Z)|//[^\n]*|/\*[\s\S]*?(?:\*/|\Z)')
 PART_NAME_RE = re.compile(r"[a-z0-9_]{1,32}")
 
 _STL_RECORD = np.dtype([("normal", "<f4", 3), ("corners", "<f4", (3, 3)), ("attributes", "<u2")])
@@ -79,7 +79,7 @@ def _render_part(name: str, build_dir: Path) -> np.ndarray | None:
 def render_parts(scad_text: str, parts: list[str], build_dir: Path) -> Meshes:
     """Write design.scad into build_dir and render its parts, a few at a time.
     Returns part -> triangles in the order of parts; parts that render empty are left out."""
-    if FORBIDDEN_RE.search(STRING_OR_COMMENT_RE.sub(" ", scad_text)):  # import/**/( is an import too
+    if FORBIDDEN_RE.search(STRING_OR_COMMENT_RE.sub(" ", scad_text.replace("\ufeff", ""))):  # import/**/( is an import too
         raise BuildError("OpenSCAD code contains forbidden construct (import, include, use, or surface)")
     for name in parts:
         if not PART_NAME_RE.fullmatch(name):

@@ -1,5 +1,6 @@
 import gzip
 import io
+from itertools import permutations
 
 import numpy as np
 from PIL import Image
@@ -110,6 +111,14 @@ def test_holograms_show_every_visible_block(seed):
     assert k == 1 and ((shown > 0) == (grid > 0)).all() and (shown[seen] == grid[seen]).all()
 
 
+@pytest.mark.parametrize("seed", [2, 3, 11, 14])
+def test_holograms_use_the_best_merge_order(seed):
+    grid = np.random.default_rng(seed).integers(0, 2, (5, 5, 5), dtype=np.uint8)
+    solid = np.zeros(grid.shape, dtype=bool)
+    counts = [len(ghost._merged(grid, solid, order)) for order in permutations(range(3))]
+    assert counts[0] > min(counts) and ghost.ghost_boxes(grid, min(counts))[0] == 1
+
+
 def test_big_holograms_stay_under_the_limit():
     grid = np.random.default_rng(1).integers(0, 3, (40, 40, 40)).astype(np.uint8)
     k, boxes = ghost.ghost_boxes(grid, 300)
@@ -186,6 +195,15 @@ def test_statue_materials(tmp_path, options, block):
     else:
         _, palette = statue_grid.glb_to_grid(file, (64, 64, 64), 20)
         assert len(palette) == 2 and block in palette[1]
+
+
+def test_eyes_are_looked_for_on_a_partly_uncoloured_statue():
+    from mcmcp import statue_eyes
+
+    red, plain = with_material(baseColorFactor=[200, 30, 30, 255]), with_material(metallicFactor=0.5)
+    plain.apply_translation((3, 0, 0))
+    picture, hit = statue_eyes._render([red, plain], -1, 4, -1, 1, 8)
+    assert hit[8, 8] and hit[8, 32] and (picture[8, 32] == 255).all() and picture[8, 8, 0] > picture[8, 8, 1]
 
 
 def test_vertex_colours_do_not_make_a_statue_see_through(tmp_path):
