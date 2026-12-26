@@ -1,18 +1,16 @@
 """The AI side of !edit: write a scan folder describing a build, and ask the AI to change it."""
 from __future__ import annotations
 
-import json
 import string
 import threading
+from collections.abc import Callable
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 import numpy as np
 
-try:
-    from . import config, interior, llm, preview
-except ImportError:
-    from mcmcp import config, interior, llm, preview
+from . import cli, interior, preview
+from .cli import Doc
 
 SYMBOLS = string.ascii_letters + string.digits + "#$%&*+=-/!:;<>~^"  # no ".", "_", "@", "?"
 CUT_EVERY = 4  # layers between cutaway pictures
@@ -197,69 +195,28 @@ def write_result(folder: Path, grid: np.ndarray, palette: list[str]) -> None:
     _write_pictures(folder, grid, palette, "result.png", "result-cut-z{z:02d}.png")
 
 
-def _task(request: str, viewer: str) -> str:
-    text = f"The player's request:\n{request.strip()}"
-    if viewer.strip():
-        text = f"{viewer.strip()}\n\n{text}"
-    return text
-
-
 def ask(
     request: str,
     folder: Path,
     *,
-    viewer: str = "",
     review: str | None = None,
     on_text: Callable[[str], Any] | None = None,
     stop: threading.Event | None = None,
-    timeout: float = config.CLAUDE_TIMEOUT,
     provider: str = "claude",
 ) -> str:
     """Ask the AI to edit the scanned build in folder. Returns the raw reply (also written to edit-reply.txt,
     or edit-review-reply.txt for a review, where review is the first reply)."""
-    if provider not in config.PROVIDERS:
-        raise llm.LlmError(f"Unknown provider: {provider!r}. Must be one of {config.PROVIDERS}")
-    work = Path(folder).resolve()
-    prompt_file = work / "edit.md"
-    prompt_file.write_text(EDIT_TEXT, encoding="utf-8")
-    task = _task(request, viewer)
-    if provider == "claude":
-        cmd = llm._cli_command(prompt_file)
-        cmd[cmd.index("--tools") + 1] = "Read"
-        text = f"{task}\n\nindex.md:\n{(work / 'index.md').read_text(encoding='utf-8')}"
-        if review is not None:
-            text += f"\n\n{REVIEW_TEXT}\n\nFirst reply:\n{review}"
-        content = [{"type": "text", "text": text}]
-        msg = {"type": "user", "message": {"role": "user", "content": content}}
-        stdin_payload: str | None = json.dumps(msg) + "\n"
-    else:
-        extra = ""
-        if review is not None:
-            (work / "edit-first-reply.txt").write_text(review, encoding="utf-8")
-            extra = f"\n\n{REVIEW_TEXT}\nThe first reply is the file {work / 'edit-first-reply.txt'}."
-        prompt = (
-            f"Read {prompt_file} first and follow it exactly.\n"
-            f"The build is scanned in the folder {work}. Read {work / 'index.md'} first, then the pictures and layer "
-            "maps you need.\n"
-            "Do not use any tools except to read files in that folder. Do not run commands or create, edit or "
-            "delete files. Reply with progress lines followed by ONE JSON fence containing the edits list "
-            f"(or KEEP when asked to review).\n\n{task}{extra}"
-        )
-        cmd = llm._agy_command(prompt)
-        stdin_payload = None
-
-    try:
-        chunks: list[str] = []
-        for chunk in llm._run_cli(cmd, stdin_payload, work, timeout, provider=provider, stop=stop):
-            chunks.append(chunk)
-            if on_text:
-                on_text(chunk)
-        reply = "".join(chunks)
-        (work / ("edit-review-reply.txt" if review is not None else "edit-reply.txt")).write_text(
-            reply, encoding="utf-8"
-        )
-        return reply
-    except llm.LlmError:
-        raise
-    except Exception as exc:
-        raise llm.LlmError(f"Edit failed: {exc}") from exc
+    content: list[str | Doc] = [
+        f"The player's request:\n{request.strip()}",
+        Doc("index.md", "The scan of the build", (folder / "index.md").read_text(encoding="utf-8"), "index.md:"),
+    ]
+    if review is not None:
+        content += [REVIEW_TEXT, Doc("edit-first-reply.txt", "The first reply", review)]
+    reply = cli.ask(
+        provider, EDIT_TEXT, content, work_dir=folder, on_text=on_text, stop=stop, read_files=True,
+        rules="Reply with progress lines, then ONE json fence with the edits list (or KEEP when asked to review). "
+        f"The pictures and layer maps that index.md names are in the folder {folder.resolve()}; read the ones you need.",
+    )
+    name = "edit-review-reply.txt" if review is not None else "edit-reply.txt"
+    (folder / name).write_text(reply, encoding="utf-8")
+    return reply

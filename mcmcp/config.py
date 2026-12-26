@@ -46,7 +46,7 @@ OPENSCAD_CMD = [_openscad] if _openscad else [
 OPENSCAD_TIMEOUT = 180  # seconds per part
 
 # Claude CLI (subscription).
-CLAUDE_MODEL = "claude-opus-5-5"
+CLAUDE_MODEL = "claude-opus-5-6"
 CLAUDE_EFFORT = "medium"
 CLAUDE_TIMEOUT = 900  # seconds for the whole call
 
@@ -60,7 +60,7 @@ HEARTBEAT_SECONDS = 30
 START_ROOM = 16                    # the quick free-space check before designing
 GAP = 3                            # blocks between the player and the build's front
 MAX_SIDE = 256                     # widest/deepest build; its chunks are force-loaded while placing
-FALLBACK_BLOCK = "minecraft:stone"
+FALLBACK_BLOCK = "minecraft:stone"  # for blocks without a better stand-in (blocks.stand_in)
 ANIMATE = True                     # !design: builders, corner markers and scaffolding (animate.py)
 REVIEW = True                      # !design: the AI checks a preview of its build once and may fix it
 BEST = False                       # !design: two designs at once, the AI keeps the better one (twice the AI usage)
@@ -68,7 +68,7 @@ SMOOTH = True                      # stairs and slabs on sloped surfaces (build.
 CREW_SIZE = 3                      # armor-stand builders
 GHOST_MAX_ENTITIES = 2000          # !design preview: most block display entities in the hologram
 GHOST_CLEAR_SECONDS = 10           # !design preview: how long removing one may wait for its chunks to load
-# Never placed; swapped for FALLBACK_BLOCK. Fluids and fire, TNT, falling blocks (plus every
+# Never placed; swapped for a look-alike (blocks.stand_in). Fluids and fire, TNT, falling blocks (plus every
 # *_concrete_powder), portals, blocks survival players can't break, and spawners.
 BANNED_BLOCKS = frozenset("minecraft:" + b for b in (
     "water", "lava", "fire", "soul_fire", "bubble_column", "tnt",
@@ -82,8 +82,9 @@ BANNED_BLOCKS = frozenset("minecraft:" + b for b in (
 
 # Placement rate limit.
 FILL_MAX_VOLUME = 4096             # blocks per /fill command (hard game limit is 32,768)
-BLOCKS_PER_SECOND = 20000
-MIN_COMMAND_DELAY = 0.002          # seconds between placement commands
+BLOCKS_PER_SECOND = 40000
+MIN_COMMAND_DELAY = 0.001          # seconds between placement commands
+SLOW_REPLY = 0.01                  # seconds; placing pauses after a command that took longer (a busy server)
 
 # !interior (the AI redoes the inside of a design).
 INTERIOR_SKIN = 1                  # blocks of the outer shell that stay as they are

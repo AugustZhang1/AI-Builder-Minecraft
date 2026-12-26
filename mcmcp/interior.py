@@ -8,10 +8,9 @@ import numpy as np
 from PIL import Image
 from scipy import ndimage
 
-try:
-    from . import build, config, preview
-except ImportError:
-    from mcmcp import build, config, preview
+from . import build, config, preview
+
+DEFAULT_REQUEST = "Furnish it to suit the build."
 
 Box = tuple[int, int, int, int, int, int, str]
 FULL = np.ones((3, 3, 3), dtype=bool)
@@ -199,7 +198,7 @@ def apply(
         if locked or not inside.free[_clip(box, grid.shape)].any()
     ]
     for box in build.detail_boxes(edits, (0, 0, 0), grid.shape):
-        new_boxes += build._split_box(box, config.FILL_MAX_VOLUME)
+        new_boxes += build.split_box(box, config.FILL_MAX_VOLUME)
     return new_grid, list(palette), new_boxes
 
 

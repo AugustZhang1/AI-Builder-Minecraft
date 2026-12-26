@@ -7,10 +7,7 @@ from typing import NamedTuple, TypeAlias
 
 import numpy as np
 
-try:
-    from . import config
-except ImportError:
-    from mcmcp import config
+from . import config
 
 Box: TypeAlias = tuple[int, int, int, int, int, int]
 

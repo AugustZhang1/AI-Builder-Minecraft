@@ -1,0 +1,235 @@
+"""Exact mesh -> block tests. Pure geometry on triangle arrays (n, 3, 3), no Minecraft.
+
+A vertical line is sent through every column of cells and crossed with the triangles once; a cell is
+solid if its centre lies between an entry and an exit. That needs one line per column instead of one
+ray per cell, uses 64-bit floats, and decides points on a shared edge the same way for both of its
+triangles, so a closed mesh never leaks.
+
+Two rules on top of "the centre is inside" keep what the design asks for:
+- A face exactly on block centres (a 3-wide box centred on a block edge has two) counts as solid on the
+  side away from the design's middle and as air on the other. So a box keeps its size and a 1-block wall
+  does not vanish, both sides of a design match, and a box right on its middle grows by a block instead
+  of losing one. A curved surface that only touches a centre adds no single-block nub.
+- Walls, plates and rods between half a block and a block thick that pass between the centres are kept
+  as one block instead of vanishing or getting holes (see lost_cells).
+"""
+from __future__ import annotations
+
+import numpy as np
+from scipy import ndimage
+
+NUDGE = 1e-3         # how far the sample points sit from the exact centres, so that no face goes through them
+NUB = 0.4            # a surface that touches a centre must also reach this far to both sides, or it is a nub
+MIN_THICK = 0.5      # thinnest wall or rod (blocks) that is kept when it passes between the centres
+CHUNK = 2_000_000    # candidate (triangle, column) pairs tested at once: caps the memory
+
+FULL = np.ones((3, 3, 3), dtype=bool)
+
+
+def _edge_lines(p: np.ndarray, q: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """The edges p -> q as lines (a, b, c, tie): a * x + b * y + c is the signed area on their side, and
+    tie is its sign for a point exactly on the line. Each edge is worked out from its smaller end, so the
+    two triangles that share it get exactly opposite answers; a point on it counts as moved a hair to +x."""
+    swap = (q[:, 0] < p[:, 0]) | ((q[:, 0] == p[:, 0]) & (q[:, 1] < p[:, 1]))
+    lo, hi = np.where(swap[:, None], q, p), np.where(swap[:, None], p, q)
+    dx, dy = hi[:, 0] - lo[:, 0], hi[:, 1] - lo[:, 1]
+    flip = np.where(swap, -1.0, 1.0)
+    tie = np.where(dy != 0, -np.sign(dy), np.sign(dx)) * 1e-300
+    return -dy * flip, dx * flip, (dy * lo[:, 0] - dx * lo[:, 1]) * flip, tie * flip
+
+
+class Columns:
+    """The crossings of a mesh with the vertical lines at xs x ys (sorted 1-D arrays)."""
+
+    def __init__(self, tris: np.ndarray, xs: np.ndarray, ys: np.ndarray):
+        self.shape = (len(xs), len(ys))
+        cols: list[np.ndarray] = []
+        heights: list[np.ndarray] = []
+        steps: list[np.ndarray] = []
+        if len(tris) and len(xs) and len(ys):
+            lo, hi = tris.min(axis=1), tris.max(axis=1)
+            i0, i1 = np.searchsorted(xs, lo[:, 0], "left"), np.searchsorted(xs, hi[:, 0], "right")
+            j0, j1 = np.searchsorted(ys, lo[:, 1], "left"), np.searchsorted(ys, hi[:, 1], "right")
+            used = np.nonzero((i1 > i0) & (j1 > j0))[0]
+            tris, i0, j0, nj = tris[used], i0[used], j0[used], (j1 - j0)[used]
+            count = (i1[used] - i0) * nj
+            lines = [_edge_lines(tris[:, e, :2], tris[:, (e + 1) % 3, :2]) for e in range(3)]
+            ends = np.cumsum(count)
+            start = 0
+            while start < len(tris):  # a few triangles at a time, so the candidate pairs stay few
+                base = ends[start - 1] if start else 0
+                stop = max(start + 1, int(np.searchsorted(ends, base + CHUNK, "right")))
+                n = count[start:stop]
+                t = np.repeat(np.arange(start, stop), n)
+                k = np.arange(len(t)) - np.repeat(ends[start:stop] - n - base, n)
+                di, dj = np.divmod(k, nj[t])
+                i, j = i0[t] + di, j0[t] + dj
+                x, y = xs[i], ys[j]
+                sides = []
+                for a, b, c, tie in lines:
+                    side = a[t] * x + b[t] * y + c[t]
+                    sides.append(np.where(side == 0, tie[t], side))
+                up = (sides[0] > 0) & (sides[1] > 0) & (sides[2] > 0)
+                hit = up | ((sides[0] < 0) & (sides[1] < 0) & (sides[2] < 0))
+                ab, bc, ca = (side[hit] for side in sides)
+                corners = tris[t[hit], :, 2]
+                z = (bc * corners[:, 0] + ca * corners[:, 1] + ab * corners[:, 2]) / (ab + bc + ca)
+                cols.append(i[hit] * len(ys) + j[hit])
+                heights.append(z)
+                steps.append(np.where(up[hit], -1, 1))  # going up: a face looking down is an entry
+                start = stop
+        col = np.concatenate(cols) if cols else np.zeros(0, dtype=np.int64)
+        z = np.concatenate(heights) if heights else np.zeros(0)
+        step = np.concatenate(steps) if steps else np.zeros(0, dtype=np.int64)
+        order = np.lexsort((z, col))
+        self.col, self.z, self.step = col[order], z[order], step[order]
+
+    def _depth(self) -> np.ndarray:
+        """How many solids each point just above a crossing is inside of (0 = outside)."""
+        total = np.cumsum(self.step)
+        if len(total) == 0:
+            return total
+        first = np.ones(len(total), dtype=bool)
+        first[1:] = self.col[1:] != self.col[:-1]
+        before = (total - self.step)[first]  # not 0 if a mesh with holes left a column open
+        return total - np.repeat(before, np.diff(np.append(np.nonzero(first)[0], len(total))))
+
+    def fill(self, zs: np.ndarray) -> np.ndarray:
+        """Whether each point xs x ys x zs is inside, as a bool array of that shape."""
+        nz = len(zs)
+        k = np.searchsorted(zs, self.z, "right")
+        change = np.zeros(self.shape[0] * self.shape[1] * (nz + 1), dtype=np.int16)
+        np.add.at(change, self.col * (nz + 1) + k, self.step.astype(np.int16))
+        change = change.reshape(*self.shape, nz + 1)[:, :, :nz]
+        return np.cumsum(change, axis=2, dtype=np.int16) != 0
+
+    def inside(self, i: np.ndarray, j: np.ndarray, z: np.ndarray) -> np.ndarray:
+        """Whether the points (xs[i], ys[j], z) are inside."""
+        if len(self.col) == 0 or len(z) == 0:
+            return np.zeros(len(z), dtype=bool)
+        col = i * self.shape[1] + j
+        low = min(self.z[0], self.z.min(), z.min()) - 1.0
+        span = max(self.z.max(), z.max()) - low + 1.0
+        n = np.searchsorted(self.col * span + (self.z - low), col * span + (z - low), "left")
+        prev = np.maximum(n - 1, 0)
+        return (n > 0) & (self.col[prev] == col) & (self._depth()[prev] != 0)
+
+    def intervals(self) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """(column, bottom, top) of every solid stretch."""
+        depth = self._depth()
+        if len(depth) == 0:
+            return self.col, self.z, self.z
+        prev = np.zeros_like(depth)
+        prev[1:] = np.where(self.col[1:] == self.col[:-1], depth[:-1], 0)
+        enter, leave = (prev == 0) & (depth != 0), (prev != 0) & (depth == 0)
+        if enter.sum() != leave.sum():  # an open mesh: drop the columns that never close
+            closed = np.bincount(self.col[enter], minlength=1) if enter.any() else np.zeros(1, dtype=int)
+            opened = np.bincount(self.col[leave], minlength=len(closed)) if leave.any() else np.zeros(len(closed), dtype=int)
+            size = max(len(closed), len(opened))
+            same = np.pad(closed, (0, size - len(closed))) == np.pad(opened, (0, size - len(opened)))
+            enter &= same[self.col]
+            leave &= same[self.col]
+        return self.col[enter], self.z[enter], self.z[leave]
+
+
+def contains(tris: np.ndarray, pts: np.ndarray) -> np.ndarray:
+    """Whether each point is inside the mesh. Fast for points on a grid (few different x and y)."""
+    if len(pts) == 0:
+        return np.zeros(0, dtype=bool)
+    xs, i = np.unique(pts[:, 0], return_inverse=True)
+    ys, j = np.unique(pts[:, 1], return_inverse=True)
+    return Columns(tris, xs, ys).inside(i.ravel(), j.ravel(), pts[:, 2])
+
+
+def middle(lo: np.ndarray, hi: np.ndarray) -> np.ndarray:
+    """The planes a design is mirrored about, as x and y; from side to side an axis whose 0 is in the
+    central half of the design was built around 0 (a figure with a staff on one side), otherwise it is
+    the centre. Heights have no mirror plane: infinity, so every z counts as below it."""
+    centre, quarter = (lo + hi) / 2, (hi - lo) / 4
+    mid = np.where(np.abs(centre) <= quarter, 0.0, centre)
+    mid[2] = np.inf
+    return mid
+
+
+def samples(lo: int, hi: int, mid: float, offset: float = 0.5) -> np.ndarray:
+    """Sample coordinates of the cells lo .. hi - 1 on one axis, nudged toward the design's middle."""
+    c = np.arange(lo, hi) + offset
+    return c + np.where(c <= mid, NUDGE, -NUDGE)
+
+
+def solid_cells(tris: np.ndarray, lo: np.ndarray, hi: np.ndarray, mid: np.ndarray) -> np.ndarray:
+    """The cells (integer corners lo <= cell < hi) whose centre is inside the mesh, as a bool array."""
+    xs, ys, zs = (samples(int(lo[a]), int(hi[a]), mid[a]) for a in range(3))
+    cols = Columns(tris, xs, ys)
+    solid = cols.fill(zs)
+    _drop_nubs(solid, tris, cols, (xs, ys, zs), lo)
+    return solid
+
+
+def _drop_nubs(solid: np.ndarray, tris: np.ndarray, cols: Columns, samples: tuple, lo: np.ndarray) -> None:
+    """Clear the cells that are solid only because a curved surface touches their centre: at a circle's
+    4 outermost points that would add a lone block."""
+    xs, ys, zs = samples
+    # The same sample points on the other side of the centres: cells that change have a face on the centre.
+    mx, my, mz = (2 * (np.arange(len(s)) + lo[a] + 0.5) - s for a, s in enumerate(samples))
+    ties = np.argwhere(solid & ~Columns(tris, mx, my).fill(mz))
+    if len(ties) == 0:
+        return
+    i, j, k = ties.T
+    # Only the columns with ties matter, so test their own coordinates.
+    ux, ui = np.unique(i, return_inverse=True)
+    uy, uj = np.unique(j, return_inverse=True)
+
+    def side(dx: float, dy: float) -> np.ndarray:
+        return Columns(tris, xs[ux] + dx, ys[uy] + dy).inside(ui.ravel(), uj.ravel(), zs[k])
+
+    nub = ~(side(NUB, 0) | side(-NUB, 0)) | ~(side(0, NUB) | side(0, -NUB))
+    nub |= ~(cols.inside(i, j, zs[k] + NUB) | cols.inside(i, j, zs[k] - NUB))
+    solid[tuple(ties[nub].T)] = False
+
+
+def lost_cells(tris: np.ndarray, solid: np.ndarray, lo: np.ndarray, mid: np.ndarray,
+               min_thick: float = MIN_THICK) -> np.ndarray:
+    """Cells to add to solid (from solid_cells) for walls, plates and rods that pass between the cell
+    centres. Lines at quarter blocks run through the mesh along all three axes; a stretch of it that is at
+    least min_thick long and holds no cell centre is lost, and the cell with most of it is kept.
+    Only whole features count: the edges of a solid shape also give short stretches, but those cells all
+    touch the shape's own blocks."""
+    shape = np.array(solid.shape)
+    keep = np.zeros(solid.shape, dtype=bool)
+    dropped = np.zeros(solid.shape, dtype=bool)
+    for axis in range(3):
+        a, b = (axis + 1) % 3, (axis + 2) % 3
+        turned = tris[:, :, [a, b, axis]]  # a cyclic change of axes keeps the triangles' orientation
+        centres = samples(int(lo[axis]), int(lo[axis] + shape[axis]), mid[axis])
+        for offset in (0.25, 0.75):  # both lines of a cell together meet every rod along a or b
+            us, vs = (samples(int(lo[d]), int(lo[d] + shape[d]), mid[d], offset) for d in (a, b))
+            col, z0, z1 = Columns(turned, us, vs).intervals()
+            lost = (z1 - z0 >= min_thick - NUDGE) & (
+                np.searchsorted(centres, z0, "right") == np.searchsorted(centres, z1, "right"))
+            if not lost.any():
+                continue
+            col, z0, z1 = col[lost], z0[lost], z1[lost]
+            first = np.floor(z0 + NUDGE).astype(int)
+            last = np.maximum(np.ceil(z1 - NUDGE).astype(int) - 1, first)
+            edge = first + 1.0  # the block border inside the stretch, if it has one
+            low, high = np.where(last > first, edge - z0, 1.0), np.where(last > first, z1 - edge, 0.0)
+            tie = np.abs(low - high) <= NUDGE  # goes to the side away from the middle, like in solid_cells
+            pick = np.where(np.where(tie, edge <= mid[axis], low > high), first, last)
+            other = np.where(pick == first, last, first)
+            cell = np.zeros((len(col), 3), dtype=int)
+            cell[:, a], cell[:, b] = np.divmod(col, len(vs))
+            for value, mask in ((pick, keep), (other, dropped)):
+                cell[:, axis] = value - int(lo[axis])
+                ok = (cell[:, axis] >= 0) & (cell[:, axis] < shape[axis])
+                if mask is dropped:
+                    ok &= other != pick
+                mask[tuple(cell[ok].T)] = True
+    keep &= ~dropped & ~solid
+    if keep.any() and solid.any():  # only the groups with a cell that stands clear of the part's own blocks
+        labels, n = ndimage.label(keep, structure=FULL)
+        clear = np.zeros(n + 1, dtype=bool)
+        clear[labels[keep & ~ndimage.binary_dilation(solid, structure=FULL)]] = True
+        clear[0] = False
+        keep = clear[labels]
+    return keep

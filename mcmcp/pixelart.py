@@ -4,96 +4,42 @@
 from __future__ import annotations
 
 import io
-import json
-from pathlib import Path
 
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageOps
 
-try:
-    from . import config
-except ImportError:
-    import config
+from . import blocks as blocklib, colours
 
 
 class PixelArtError(Exception):
     pass
 
 
-_PALETTE_CACHE: dict[str, list[int]] | None = None
-_PALETTE_DATA: tuple[list[str], np.ndarray] | None = None
+def _colour_steps(arr: np.ndarray) -> list[np.ndarray]:
+    """How much the colour changes from each row to the next, and from each column to the next."""
+    rgba = arr.astype(np.int16)
+    return [np.abs(np.diff(rgba, axis=axis)).sum(axis=(1 - axis, 2)).astype(np.float64) for axis in (0, 1)]
 
 
-def load_palette(palette_path: Path | str | None = None) -> dict[str, list[int]]:
-    """Load palette.json mapping block IDs to [R, G, B] values."""
-    global _PALETTE_CACHE
-    if palette_path is None:
-        if _PALETTE_CACHE is not None:
-            return _PALETTE_CACHE
-        palette_path = config.PALETTE_FILE
-    with open(palette_path, "r", encoding="utf-8") as f:
-        data: dict[str, list[int]] = json.load(f)
-    if palette_path == config.PALETTE_FILE or palette_path is None:
-        _PALETTE_CACHE = data
-    return data
+def _steps_at_borders(steps: np.ndarray, k: int) -> bool:
+    """Whether the colour changes at the borders of k-pixel cells and hardly inside them, as in an
+    enlarged sprite; in a photo it changes everywhere."""
+    borders = steps[k - 1 :: k]
+    inside = (steps.sum() - borders.sum()) / max(1, len(steps) - len(borders))
+    return inside == 0 or borders.mean() > 4 * inside
 
 
-def rgb_to_lab(rgb: np.ndarray) -> np.ndarray:
-    """Convert sRGB array in [0, 255] to CIELAB (D65 illuminant)."""
-    v = rgb.astype(np.float64) / 255.0
-    # sRGB -> linear sRGB
-    linear = np.where(v <= 0.04045, v / 12.92, ((v + 0.055) / 1.055) ** 2.4)
-
-    # linear sRGB -> XYZ (D65)
-    # fmt: off
-    m_srgb_to_xyz = np.array([
-        [0.4124564, 0.3575761, 0.1804375],
-        [0.2126729, 0.7151522, 0.0721750],
-        [0.0193339, 0.1191920, 0.9503041],
-    ], dtype=np.float64)
-    # fmt: on
-    xyz = linear @ m_srgb_to_xyz.T
-
-    # Normalize by D65 reference white
-    d65 = np.array([0.95047, 1.00000, 1.08883], dtype=np.float64)
-    t = xyz / d65
-
-    delta = 6.0 / 29.0
-    delta_cubed = delta ** 3  # approx 0.008856
-
-    f_t = np.where(t > delta_cubed, np.cbrt(t), (t / (3.0 * delta ** 2)) + (4.0 / 29.0))
-
-    fx = f_t[..., 0]
-    fy = f_t[..., 1]
-    fz = f_t[..., 2]
-
-    l_star = 116.0 * fy - 16.0
-    a_star = 500.0 * (fx - fy)
-    b_star = 200.0 * (fy - fz)
-
-    return np.stack([l_star, a_star, b_star], axis=-1)
-
-
-def get_palette_data() -> tuple[list[str], np.ndarray]:
-    """Returns cached (block_id_list, lab_array_of_shape_(K, 3))."""
-    global _PALETTE_DATA
-    if _PALETTE_DATA is None:
-        palette_dict = load_palette()
-        blocks = list(palette_dict.keys())
-        rgbs = np.array(list(palette_dict.values()), dtype=np.uint8)
-        labs = rgb_to_lab(rgbs)
-        _PALETTE_DATA = (blocks, labs)
-    return _PALETTE_DATA
-
-
-def find_nearest_palette(pixels_lab: np.ndarray, palette_lab: np.ndarray) -> np.ndarray:
-    """Vectorized nearest palette colour matching in CIELAB."""
-    result = np.empty(len(pixels_lab), dtype=np.int32)
-    for i in range(0, len(pixels_lab), 32768):
-        chunk = pixels_lab[i:i + 32768]
-        dists = np.sum((chunk[:, None, :] - palette_lab[None, :, :]) ** 2, axis=2)
-        result[i:i + len(chunk)] = np.argmin(dists, axis=1)
-    return result
+def _even(cells: np.ndarray) -> np.ndarray | None:
+    """The colour of each cell (n, texels, 4) as (n, 4), or None if one is not even: at least 85% of its
+    texels within 48 of its median colour (JPEG blurs the edges) and all or none of them see-through."""
+    opaque = cells[..., 3] >= 128
+    if not np.all(opaque.all(axis=1) | ~opaque.any(axis=1)):
+        return None
+    median = np.median(cells[..., :3], axis=1, keepdims=True)
+    close = np.all(np.abs(cells[..., :3] - median) <= 48, axis=2)
+    if not np.all(close.mean(axis=1) >= 0.85):
+        return None
+    return np.concatenate([median[:, 0], cells[:, 0, 3:]], axis=1).astype(np.uint8)
 
 
 def native_image(image_bytes: bytes, max_side: int) -> Image.Image:
@@ -105,7 +51,7 @@ def native_image(image_bytes: bytes, max_side: int) -> Image.Image:
                 raw_img.seek(0)
             except (AttributeError, EOFError):
                 pass
-            img = raw_img.convert("RGBA")
+            img = ImageOps.exif_transpose(raw_img).convert("RGBA")
     except Exception as e:
         raise PixelArtError(f"Cannot open image: {e}") from e
 
@@ -115,22 +61,16 @@ def native_image(image_bytes: bytes, max_side: int) -> Image.Image:
 
     h, w = arr.shape[:2]
 
-    # Sprite detection on untrimmed image:
-    # Find largest k from 64 down to 2 dividing width and height such that every k x k cell is consistent
-    # A cell is consistent if >= 85% of its texels are within 48 of the cell's median colour
-    # (tolerates JPEG ringing at edges) and its opacity is uniform. The shrunk sprite must keep
-    # at least 8 pixels on its shorter side, so flat-colour images are not collapsed.
+    # Sprite detection on the untrimmed image: the largest cell size that divides it into even cells. The
+    # sprite keeps at least 8 pixels on its shorter side, so flat-colour images are not collapsed.
+    steps = _colour_steps(arr)
     for k in range(min(64, h // 8, w // 8), 1, -1):
-        if h % k != 0 or w % k != 0:
+        if h % k or w % k or not all(_steps_at_borders(d, k) for d in steps):
             continue
-        cells = arr.reshape(h // k, k, w // k, k, 4).transpose(0, 2, 1, 3, 4).reshape(h // k, w // k, k * k, 4)
-        opaque = cells[..., 3] >= 128
-        if not np.all(np.all(opaque, axis=2) | np.all(~opaque, axis=2)):
-            continue
-        median = np.median(cells[..., :3], axis=2, keepdims=True)
-        close = np.all(np.abs(cells[..., :3] - median) <= 48, axis=3)
-        if np.all(close.mean(axis=2) >= 0.85):
-            arr = np.concatenate([median[:, :, 0, :], cells[:, :, :1, 3]], axis=2).astype(np.uint8)
+        cells = arr.reshape(h // k, k, w // k, k, 4).transpose(0, 2, 1, 3, 4).reshape(-1, k * k, 4)
+        sprite = _even(cells)
+        if sprite is not None:
+            arr = sprite.reshape(h // k, w // k, 4)
             break
 
     # Trim fully transparent border rows/columns (alpha < 128)
@@ -146,7 +86,7 @@ def native_image(image_bytes: bytes, max_side: int) -> Image.Image:
     cmax = len(cols) - 1 - int(np.argmax(cols[::-1]))
     arr = arr[rmin : rmax + 1, cmin : cmax + 1, :]
 
-    img = Image.fromarray(arr, mode="RGBA")
+    img = Image.fromarray(arr)
 
     # Downscale if longest side > max_side keeping aspect
     cur_max = max(img.width, img.height)
@@ -187,11 +127,8 @@ def image_to_grid(img: Image.Image, width: int) -> tuple[np.ndarray, list[str]]:
     if not np.any(opaque_mask):
         raise PixelArtError("Image has no opaque pixel")
 
-    opaque_rgb = arr[opaque_mask, :3]
-    opaque_lab = rgb_to_lab(opaque_rgb)
-
-    palette_blocks, palette_lab = get_palette_data()
-    nearest_indices = find_nearest_palette(opaque_lab, palette_lab)
+    palette_blocks, palette_lab = blocklib.common_blocks()
+    nearest_indices = colours.nearest_rgb(arr[opaque_mask, :3], palette_lab)
 
     unique_indices, inverse = np.unique(nearest_indices, return_inverse=True)
     used_palette = ["minecraft:air"] + [palette_blocks[i] for i in unique_indices]
@@ -208,31 +145,9 @@ def image_to_grid(img: Image.Image, width: int) -> tuple[np.ndarray, list[str]]:
 
 
 def preview_png(grid: np.ndarray, palette: list[str]) -> bytes:
-    """A PNG of the block picture, each block drawn as an 8x8 swatch."""
-    if grid.ndim == 3:
-        w = grid.shape[0]
-        h = grid.shape[2]
-        block_indices = grid[:, 0, ::-1].T
-    elif grid.ndim == 2:
-        w = grid.shape[0]
-        h = grid.shape[1]
-        block_indices = grid[:, ::-1].T
-    else:
-        raise ValueError(f"Unexpected grid shape: {grid.shape}")
-
-    palette_rgb_dict = load_palette()
-    swatch_palette = np.zeros((len(palette), 4), dtype=np.uint8)
-    for i, block_id in enumerate(palette):
-        if i == 0 or block_id == "minecraft:air":
-            swatch_palette[i] = [0, 0, 0, 0]
-        else:
-            rgb = palette_rgb_dict.get(block_id, [128, 128, 128])
-            swatch_palette[i] = [rgb[0], rgb[1], rgb[2], 255]
-
-    pixels_1x1 = swatch_palette[block_indices]  # shape (h, w, 4)
-    swatches = np.repeat(np.repeat(pixels_1x1, 8, axis=0), 8, axis=1)  # shape (8h, 8w, 4)
-    img = Image.fromarray(swatches, mode="RGBA")
-
+    """A PNG of the block picture (W, 1, H), each block drawn as an 8x8 swatch."""
+    swatches = np.array([[0, 0, 0, 0]] + [[*blocklib.block_color(b), 255] for b in palette[1:]], dtype=np.uint8)
+    img = Image.fromarray(swatches[grid[:, 0, ::-1].T])
     buf = io.BytesIO()
-    img.save(buf, format="PNG")
+    img.resize((img.width * 8, img.height * 8), Image.Resampling.NEAREST).save(buf, format="PNG")
     return buf.getvalue()

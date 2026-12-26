@@ -14,8 +14,12 @@ import threading
 
 from mcp.server.mcpserver import MCPServer
 
-from . import config, main
+from . import chat, config
+from .design_runs import run_build, run_fix, run_move, run_place
+from .image_runs import run_pixelart
+from .placing import clear_preview
 from .rcon import Rcon
+from .state import PREVIEWS, STOP, player_key
 
 server = MCPServer(
     "mcmcp",
@@ -28,17 +32,15 @@ server = MCPServer(
 _lock = threading.Lock()
 _rcon: Rcon | None = None
 _log = threading.local()  # chat lines sent during the current tool call
-_send_message = main.send_message
 
 
-def _recording_send(rcon, player, msg, prefix="[design]"):
+def _record(msg: str) -> None:
     lines = getattr(_log, "lines", None)
     if lines is not None:
         lines.append(msg)
-    _send_message(rcon, player, msg, prefix)
 
 
-main.send_message = _recording_send  # the pipeline looks it up at call time
+chat.listener = _record
 
 
 def _get_rcon() -> Rcon:
@@ -76,7 +78,7 @@ async def design(player: str, description: str, image_url: str | None = None) ->
     """Designs a build from a description (and optional reference image link) and shows
     it as a preview in front of the player. Takes a few minutes."""
     return await _run(
-        lambda rcon, p: main.run_build(rcon, p, description, image_url=image_url, preview=True),
+        lambda rcon, p: run_build(rcon, p, description, image_url=image_url, preview=True),
         player,
     )
 
@@ -84,36 +86,36 @@ async def design(player: str, description: str, image_url: str | None = None) ->
 @server.tool()
 async def fix(player: str, changes: str) -> str:
     """Changes the player's last design as described, e.g. 'make the roof taller'."""
-    return await _run(main.run_fix, player, changes)
+    return await _run(run_fix, player, changes)
 
 
 @server.tool()
 async def move(player: str) -> str:
     """Moves the preview to where the player stands, facing where they look."""
-    return await _run(main.run_move, player)
+    return await _run(run_move, player)
 
 
 @server.tool()
 async def place(player: str) -> str:
     """Builds the preview where it is (or the last design where the player stands)."""
-    return await _run(main.run_place, player)
+    return await _run(run_place, player)
 
 
 @server.tool()
 async def pixelart(player: str, image_url: str, width: int | None = None) -> str:
     """Builds a picture as a flat wall in front of the player (no AI)."""
-    return await _run(main.run_pixelart, player, image_url, width)
+    return await _run(run_pixelart, player, image_url, width)
 
 
 @server.tool()
 async def stop(player: str) -> str:
     """Stops the running build, or removes the player's preview."""
     if _lock.locked():
-        main.STOP.set()
+        STOP.set()
         return "Stopping..."
-    if player.strip().lower() not in main.PREVIEWS:
+    if player_key(player) not in PREVIEWS:
         return "Nothing is running."
-    result = await _run(main.clear_preview, player)
+    result = await _run(clear_preview, player)
     return "Preview removed." if result == "Done." else result
 
 

@@ -1,23 +1,19 @@
 """Posing, face stamping, colour mapping, and review previews for figure builds."""
 from __future__ import annotations
 
+import functools
 import io
-import json
 import logging
 import math
-from pathlib import Path
 import re
 from typing import Any, NamedTuple
 
 import numpy as np
 from PIL import Image, ImageDraw
-import trimesh
 from trimesh.transformations import rotation_matrix as rot
 
-try:
-    from . import build
-except ImportError:
-    from mcmcp import build
+from . import blocks as blocklib, build, colours, preview, voxel
+from .scad import Meshes
 
 logger = logging.getLogger("mcmcp")
 
@@ -63,76 +59,22 @@ LEAN: dict[str, int] = {
     "strong": 20,
 }
 
-FENCE_RE = re.compile(r"```([a-zA-Z0-9_-]*)[^\S\r\n]*\r?\n([\s\S]*?)```")
 
 
-def _lab(rgb: tuple[float, float, float] | list[int] | np.ndarray) -> tuple[float, float, float]:
-    """Convert sRGB (0-255) to CIELAB (D65)."""
-    def lin(c: float) -> float:
-        c /= 255.0
-        return c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
-
-    r, g, b = (lin(float(v)) for v in rgb)
-    x = (0.4124 * r + 0.3576 * g + 0.1805 * b) / 0.95047
-    y = 0.2126 * r + 0.7152 * g + 0.0722 * b
-    z = (0.0193 * r + 0.1192 * g + 0.9505 * b) / 1.08883
-    f = lambda t: t ** (1 / 3) if t > 0.008856 else 7.787 * t + 16 / 116
-    fx, fy, fz = f(x), f(y), f(z)
-    return 116 * fy - 16, 500 * (fx - fy), 200 * (fy - fz)
+@functools.cache
+def _candidates() -> tuple[list[str], np.ndarray]:
+    """The CANDIDATES that have a known colour, with their CIELAB colours."""
+    table = blocklib.colour_table()
+    ids = ["minecraft:" + b for b in CANDIDATES if "minecraft:" + b in table]
+    return ids, colours.rgb_to_lab(np.array([table[b] for b in ids]))
 
 
-def de2000(l1: tuple[float, float, float], l2: tuple[float, float, float]) -> float:
-    """CIEDE2000 colour difference of two CIELAB colours (plain CIELAB distance turns blues purple)."""
-    L1, a1, b1 = l1
-    L2, a2, b2 = l2
-    C1, C2 = math.hypot(a1, b1), math.hypot(a2, b2)
-    Cb = (C1 + C2) / 2
-    G = 0.5 * (1 - math.sqrt(Cb**7 / (Cb**7 + 25**7)))
-    a1p, a2p = (1 + G) * a1, (1 + G) * a2
-    C1p, C2p = math.hypot(a1p, b1), math.hypot(a2p, b2)
-    h1p = math.degrees(math.atan2(b1, a1p)) % 360
-    h2p = math.degrees(math.atan2(b2, a2p)) % 360
-    dLp, dCp = L2 - L1, C2p - C1p
-    dh = h2p - h1p
-    if C1p * C2p == 0:
-        dh = 0.0
-    elif dh > 180:
-        dh -= 360
-    elif dh < -180:
-        dh += 360
-    dHp = 2 * math.sqrt(C1p * C2p) * math.sin(math.radians(dh / 2))
-    Lbp, Cbp = (L1 + L2) / 2, (C1p + C2p) / 2
-    if C1p * C2p == 0:
-        hbp = h1p + h2p
-    elif abs(h1p - h2p) <= 180:
-        hbp = (h1p + h2p) / 2
-    else:
-        hbp = (h1p + h2p + 360) / 2 if h1p + h2p < 360 else (h1p + h2p - 360) / 2
-    T = (
-        1
-        - 0.17 * math.cos(math.radians(hbp - 30))
-        + 0.24 * math.cos(math.radians(2 * hbp))
-        + 0.32 * math.cos(math.radians(3 * hbp + 6))
-        - 0.20 * math.cos(math.radians(4 * hbp - 63))
-    )
-    dth = 30 * math.exp(-(((hbp - 275) / 25) ** 2))
-    RC = 2 * math.sqrt(Cbp**7 / (Cbp**7 + 25**7))
-    SL = 1 + 0.015 * (Lbp - 50) ** 2 / math.sqrt(20 + (Lbp - 50) ** 2)
-    SC, SH = 1 + 0.045 * Cbp, 1 + 0.015 * Cbp * T
-    RT = -math.sin(math.radians(2 * dth)) * RC
-    return math.sqrt((dLp / SL) ** 2 + (dCp / SC) ** 2 + (dHp / SH) ** 2 + RT * (dCp / SC) * (dHp / SH))
-
-
+@functools.cache
 def nearest(hex_colour: str) -> str:
     """Find the CANDIDATES block whose average texture colour is closest to hex_colour (CIEDE2000)."""
-    block_colors = build._block_colors()
     h = hex_colour.lstrip("#")
-    target = _lab((int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)))
-    best = min(
-        (b for b in CANDIDATES if "minecraft:" + b in block_colors),
-        key=lambda b: de2000(_lab(block_colors["minecraft:" + b]), target),
-    )
-    return "minecraft:" + best
+    ids, labs = _candidates()
+    return ids[int(colours.nearest_rgb(np.array([[int(h[i : i + 2], 16) for i in (0, 2, 4)]]), labs)[0])]
 
 
 def apply_colors(data: dict, blocks: dict[str, str]) -> None:
@@ -153,33 +95,17 @@ def apply_colors(data: dict, blocks: dict[str, str]) -> None:
                 pass
 
 
-def features(raw: str | None) -> tuple[dict | None, dict | None]:
-    """Extract (pose, face) dicts from the first json code fence block in raw."""
-    if not raw or not isinstance(raw, str):
-        return None, None
-    try:
-        json_blocks = [c for lang, c in FENCE_RE.findall(raw) if lang.lower() == "json"]
-        if not json_blocks:
-            return None, None
-        data = json.loads(json_blocks[0])
-        if not isinstance(data, dict):
-            return None, None
-        pose = data.get("pose")
-        face = data.get("face")
-        pose_out = pose if isinstance(pose, dict) and len(pose) > 0 else None
-        face_out = face if isinstance(face, dict) and len(face) > 0 else None
-        return pose_out, face_out
-    except Exception:
-        return None, None
-
-
 class Posed(NamedTuple):
-    heads: list[trimesh.Trimesh]  # the posed head part meshes, or all meshes when there are no head parts
-    centre: np.ndarray | None     # the posed face centre (design coordinates), None without a face
-    tilt: float                   # head tilt in degrees (0 without a pose)
-    head_R: np.ndarray            # 3x3 rotation the head went through (identity without a pose)
-    grid_min: np.ndarray          # floor of the min corner of all loaded meshes after posing, exactly what
-                                  # build._load_meshes uses as the scale-down origin
+    heads: list[str]           # the head parts, or all parts when the pose names none
+    centre: np.ndarray | None  # the posed face centre (design coordinates), None without a face
+    tilt: float                # head tilt in degrees (0 without a pose)
+    head_R: np.ndarray         # 3x3 rotation the head went through (identity without a pose)
+
+    def scaled(self, scale: float, origin: np.ndarray) -> Posed:
+        """The same after build.fit scaled the meshes down from origin."""
+        if self.centre is None or scale == 1.0:
+            return self
+        return self._replace(centre=origin + scale * (self.centre - origin))
 
 
 def degrees(value: Any, table: dict[str, int], what: str) -> float:
@@ -204,11 +130,12 @@ def sign(side: Any, what: str) -> int:
 
 
 def pose_meshes(
-    meshes: dict[str, trimesh.Trimesh],
+    meshes: Meshes,
     pose: dict,
     face_centre: Any = None,
-) -> tuple[np.ndarray | None, float, list[str], np.ndarray]:
-    """Pose meshes in place according to pose dict."""
+) -> tuple[Meshes, Posed]:
+    """The meshes turned, leaned and tilted as the pose dict says, and where that puts the head."""
+    meshes = dict(meshes)
     body = pose.get("body") or {}
     head = pose.get("head") or {}
     head_parts_req = pose.get("head_parts") or []
@@ -217,8 +144,7 @@ def pose_meshes(
         if p not in meshes:
             logger.warning("pose: head part %r has no mesh, ignored", p)
 
-    lo = np.min([m.bounds[0] for m in meshes.values()], axis=0)
-    hi = np.max([m.bounds[1] for m in meshes.values()], axis=0)
+    lo, hi = build.bounds(meshes)
     ground0 = lo[2]
     body_yaw = sign(body.get("toward"), "body.toward") * degrees(body.get("turn"), TURN, "body.turn")
     head_yaw = sign(head.get("toward"), "head.toward") * degrees(head.get("turn"), TURN, "head.turn")
@@ -234,44 +160,36 @@ def pose_meshes(
 
     def apply(M: np.ndarray, names: list[str]) -> None:
         for n in names:
-            meshes[n].apply_transform(M)
+            meshes[n] = meshes[n] @ M[:3, :3].T + M[:3, 3]
 
     def move(M: np.ndarray, p: np.ndarray | list[float]) -> np.ndarray:
         return (M @ [*p, 1])[:3]
 
-    def bounds(names: list[str] | dict[str, trimesh.Trimesh]) -> tuple[np.ndarray, np.ndarray]:
-        part_list = list(names.keys()) if isinstance(names, dict) else names
-        return (
-            np.min([meshes[n].bounds[0] for n in part_list], axis=0),
-            np.max([meshes[n].bounds[1] for n in part_list], axis=0),
-        )
-
     if heads:
-        hlo, hhi = bounds(heads)
+        hlo, hhi = build.bounds({n: meshes[n] for n in heads})
         neck = np.array(pose.get("neck") or [(hlo[0] + hhi[0]) / 2, (hlo[1] + hhi[1]) / 2, hlo[2]], dtype=float)
     else:
         neck = np.zeros(3)
 
     centre = None if face_centre is None else np.array(face_centre, dtype=float)
     M1 = rot(math.radians(body_yaw), Z, (lo + hi) / 2)
-    apply(M1, list(meshes.keys()))
+    apply(M1, list(meshes))
     neck1 = move(M1, neck)
     head_Ms = [M1]  # the transforms the head went through, in order
     if heads:
         M2 = rot(math.radians(rel), Z, neck1)
         apply(M2, heads)
         head_Ms.append(M2)
-    lo2, hi2 = bounds(meshes)
+    lo2, hi2 = build.bounds(meshes)
     M3 = rot(math.radians(lean), Y, [(lo2[0] + hi2[0]) / 2, (lo2[1] + hi2[1]) / 2, lo2[2]])
-    apply(M3, list(meshes.keys()))
+    apply(M3, list(meshes))
     head_Ms.append(M3)
     if heads:
         M4 = rot(math.radians(tilt - lean), Y, move(M3, neck1))
         apply(M4, heads)
         head_Ms.append(M4)
-    dz = ground0 - bounds(meshes)[0][2]
-    for m in meshes.values():
-        m.apply_translation([0, 0, dz])
+    dz = ground0 - build.bounds(meshes)[0][2]
+    meshes = {name: m + [0, 0, dz] for name, m in meshes.items()}
     if centre is not None:
         for M in head_Ms:
             centre = move(M, centre)
@@ -288,55 +206,22 @@ def pose_meshes(
         heads,
     )
     head_R = np.linalg.multi_dot(head_Ms[::-1])[:3, :3] if len(head_Ms) > 1 else head_Ms[0][:3, :3]
-    return centre, tilt, heads, head_R
+    return meshes, Posed(heads or list(meshes), centre, tilt, head_R)
 
 
-def pose_parts(
-    stls: dict[str, Path],
-    pose: dict | None,
-    face: dict | None,
-) -> Posed | None:
-    """Pose meshes from STLs and export posed STLs in-place. Returns Posed or None."""
-    if not (pose or face) or not stls:
-        return None
-
-    meshes: dict[str, trimesh.Trimesh] = {}
-    for name, path in stls.items():
-        try:
-            m = trimesh.load(str(path))
-            if isinstance(m, trimesh.Scene):
-                m = trimesh.util.concatenate(m.dump())
-            if m is not None and not m.is_empty and len(m.faces) > 0:
-                meshes[name] = m
-        except Exception:
-            pass
-
-    if not meshes:
-        return None
-
+def pose_parts(meshes: Meshes, pose: dict | None, face: dict | None) -> tuple[Meshes, Posed]:
+    """The posed meshes (the same ones without a pose) and where the head and its face are."""
     centre = None
     if isinstance(face, dict):
         c = face.get("center")
-        if isinstance(c, (list, tuple, np.ndarray)) and len(c) == 3:
+        if isinstance(c, (list, tuple)) and len(c) == 3:
             try:
-                centre = np.array([float(x) for x in c], dtype=float)
+                centre = np.array([float(x) for x in c])
             except (ValueError, TypeError):
                 centre = None
-
     if pose:
-        centre, tilt, head_names, head_R = pose_meshes(meshes, pose, face_centre=centre)
-        for name, m in meshes.items():
-            m.export(str(stls[name]))
-        heads = [meshes[p] for p in head_names if p in meshes] or list(meshes.values())
-    else:
-        tilt = 0.0
-        head_R = np.eye(3)
-        heads = list(meshes.values())
-
-    union_min = np.min([m.bounds[0] for m in meshes.values()], axis=0)
-    grid_min = np.floor(union_min)
-
-    return Posed(heads=heads, centre=centre, tilt=tilt, head_R=head_R, grid_min=grid_min)
+        return pose_meshes(meshes, pose, face_centre=centre)
+    return meshes, Posed(heads=list(meshes), centre=centre, tilt=0.0, head_R=np.eye(3))
 
 
 def paint_face(
@@ -346,8 +231,10 @@ def paint_face(
     scale: float,
     face: dict,
     posed: Posed,
+    meshes: Meshes,
 ) -> list[tuple[int, int, int, str]]:
-    """Stamp face grid on the frontmost head voxels around the posed face centre."""
+    """Stamp the face grid on the frontmost head voxels around the posed face centre. meshes, scale and
+    posed are the design's after build.fit. Changes grid and palette; returns the painted cells."""
     if (
         not isinstance(face, dict)
         or not isinstance(posed, Posed)
@@ -386,20 +273,7 @@ def paint_face(
         return []
     rows_padded = [r.ljust(W, ".") for r in rows]
 
-    grid_min = posed.grid_min
-    if scale != 1.0:
-        centre = grid_min + scale * (posed.centre - grid_min)
-        head_meshes = []
-        for m in posed.heads:
-            m_copy = m.copy()
-            m_copy.apply_translation(-grid_min)
-            m_copy.apply_scale(scale)
-            m_copy.apply_translation(grid_min)
-            head_meshes.append(m_copy)
-    else:
-        centre = posed.centre
-        head_meshes = posed.heads
-
+    centre = posed.centre
     R = posed.head_R
     cx, cy, cz = centre
     phi = math.radians(posed.tilt)
@@ -440,12 +314,13 @@ def paint_face(
         )
         return []
 
-    pts = np.array(
-        [[off_0 + i + 0.5, off_1 + j + 0.5, off_2 + k + 0.5] for i, j, k, _, _ in cells]
-    ).reshape(-1, 3)
+    # A hair behind the centres and to both sides, for heads with a face exactly on block centres.
+    pts = np.array([[off_0 + i + 0.5, off_1 + j + 0.5, off_2 + k + 0.5] for i, j, k, _, _ in cells])
     inside = np.zeros(len(cells), dtype=bool)
-    for m in head_meshes:
-        inside |= build._contains(m, pts)
+    for name in posed.heads:
+        if name in meshes:
+            for dx in (-voxel.NUDGE, voxel.NUDGE):
+                inside |= voxel.contains(meshes[name], pts + [dx, voxel.NUDGE, voxel.NUDGE])
 
     painted: list[tuple[int, int, int, str]] = []
     deep = 0
@@ -502,24 +377,14 @@ def head_closeup(
     grid: np.ndarray,
     palette: list[str],
     offset: np.ndarray | tuple[int, int, int] | list[int],
-    scale: float,
     posed: Posed,
+    meshes: Meshes,
 ) -> bytes | None:
     """The front view of the head region (~600 px tall) as PNG bytes."""
-    if not posed.heads:
+    heads = {name: meshes[name] for name in posed.heads if name in meshes}
+    if not heads:
         return None
-
-    if scale != 1.0:
-        raw_lo = np.min([m.bounds[0] for m in posed.heads], axis=0)
-        raw_hi = np.max([m.bounds[1] for m in posed.heads], axis=0)
-        p1 = posed.grid_min + scale * (raw_lo - posed.grid_min)
-        p2 = posed.grid_min + scale * (raw_hi - posed.grid_min)
-        head_lo = np.minimum(p1, p2)
-        head_hi = np.maximum(p1, p2)
-    else:
-        head_lo = np.min([m.bounds[0] for m in posed.heads], axis=0)
-        head_hi = np.max([m.bounds[1] for m in posed.heads], axis=0)
-
+    head_lo, head_hi = build.bounds(heads)
     off = np.asarray(offset)
     lo = head_lo - 3 - off
     hi = head_hi + 3 - off
@@ -533,10 +398,10 @@ def head_closeup(
         return None
 
     rgb = np.array(
-        [[30, 30, 30] if n == 0 else build.block_color(b) for n, b in enumerate(palette)],
+        [[30, 30, 30] if n == 0 else blocklib.block_color(b) for n, b in enumerate(palette)],
         dtype=np.float32,
     )
-    view = build._render_view(subgrid, rgb, proj_axis=1)
+    view = preview.render_view(subgrid, rgb, proj_axis=1)
     if view.shape[0] == 0 or view.shape[1] == 0:
         return None
 

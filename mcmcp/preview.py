@@ -1,6 +1,7 @@
 """Preview images (isometric screenshot and mesh views) and GLB export."""
 from __future__ import annotations
 
+import functools
 import io
 import math
 from pathlib import Path
@@ -9,10 +10,8 @@ import numpy as np
 from PIL import Image, ImageDraw
 import trimesh
 
-try:
-    from . import build
-except ImportError:
-    from mcmcp import build
+from . import blocks as blocklib
+from .scad import Meshes
 
 BG_COLOR = (30, 30, 30)
 PAD = 12
@@ -21,21 +20,89 @@ LIGHT_DIR = np.array([-0.5, -0.5, 1.0], dtype=np.float32)
 LIGHT_DIR /= np.linalg.norm(LIGHT_DIR)
 
 
-def _load_parts(stls: dict[str, Path], blocks: dict[str, str]) -> list[tuple[str, trimesh.Trimesh, tuple[int, int, int]]]:
-    """(part, mesh, block colour) for each part that has a non-empty STL; others are skipped."""
-    parts = []
-    for part_name, block_id in blocks.items():
-        if part_name not in stls or not Path(stls[part_name]).exists():
-            continue
-        try:
-            m = trimesh.load(str(stls[part_name]))
-            if isinstance(m, trimesh.Scene):
-                m = trimesh.util.concatenate(m.dump())
-        except Exception:
-            continue
-        if m is not None and not m.is_empty and len(m.faces) > 0:
-            parts.append((part_name, m, build.block_color(block_id.split("[", 1)[0])))
-    return parts
+def palette_colours(palette: list[str]) -> np.ndarray:
+    """The colour of every palette entry (n, 3); air is the background."""
+    return np.array(
+        [BG_COLOR if n == 0 or b == blocklib.AIR else blocklib.block_color(b) for n, b in enumerate(palette)],
+        dtype=np.float32,
+    )
+
+
+def _png(img: Image.Image) -> bytes:
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    return buf.getvalue()
+
+
+_AO_NEIGHBOURS = [(-1, 0, 1.0), (1, 0, 1.0), (0, -1, 1.0), (0, 1, 1.0),
+                  (-1, -1, 0.5), (-1, 1, 0.5), (1, -1, 0.5), (1, 1, 0.5)]  # (da, db, weight)
+
+
+def render_view(
+    grid: np.ndarray,
+    palette_rgb: np.ndarray,
+    proj_axis: int,
+    reverse_proj: bool = False,
+) -> np.ndarray:
+    """Renders a single orthographic view of shape (H, W, 3), one pixel per cell. Farther cells are
+    darker, and so is a cell next to cells that stand in front of it (ambient occlusion, as with the
+    game's smooth lighting), so relief shows in the flat views."""
+    v = np.moveaxis(grid, proj_axis, -1)
+    if reverse_proj:
+        v = v[:, :, ::-1]
+
+    D = v.shape[-1]
+    solid = v > 0
+    has_solid = np.any(solid, axis=-1)
+    first_idx = np.argmax(solid, axis=-1)
+    block_val = np.take_along_axis(v, first_idx[..., None], axis=-1).squeeze(-1)
+
+    depth = np.where(has_solid, first_idx.astype(np.float32), np.inf)
+    padded = np.pad(depth, 1, constant_values=np.inf)
+    occlusion = np.zeros(depth.shape, dtype=np.float32)
+    for da, db, w in _AO_NEIGHBOURS:
+        nb = padded[1 + da : 1 + da + depth.shape[0], 1 + db : 1 + db + depth.shape[1]]
+        with np.errstate(invalid="ignore"):  # air next to air: inf - inf, counted as 0
+            diff = np.nan_to_num(depth - nb, nan=0.0, neginf=0.0, posinf=0.0)
+        occlusion += w * np.clip(diff, 0, 3) / 3
+    shade = (1.0 - 0.6 * (first_idx.astype(np.float32) / max(D - 1, 1))) * np.clip(1.0 - 0.09 * occlusion, 0.45, 1.0)
+
+    base_rgb = palette_rgb[block_val]
+    shaded_rgb = base_rgb * shade[..., None]
+    clipped_rgb = np.clip(np.round(shaded_rgb), 0, 255).astype(np.uint8)
+
+    bg_color = np.array([30, 30, 30], dtype=np.uint8)
+    view_rgb = np.where(has_solid[..., None], clipped_rgb, bg_color)
+
+    # Transpose (A, B) to (B, A) and flip rows so up in image is +z (for top: +y)
+    view_2d = np.transpose(view_rgb, (1, 0, 2))[::-1, :, :]
+
+    return view_2d
+
+
+def orthographic(grid: np.ndarray, palette: list[str]) -> Image.Image:
+    """Three orthographic views (front, side, top) side by side."""
+    palette_rgb = palette_colours(palette)
+    front_px = render_view(grid, palette_rgb, proj_axis=1, reverse_proj=False)
+    side_px = render_view(grid, palette_rgb, proj_axis=0, reverse_proj=True)
+    top_px = render_view(grid, palette_rgb, proj_axis=2, reverse_proj=True)
+
+    cell = max(4, min(16, 400 // max(grid.shape)))  # px per block: small builds drawn bigger
+    views = [np.repeat(np.repeat(v, cell, axis=0), cell, axis=1) for v in (front_px, side_px, top_px)]
+    pad = 12
+    max_h = max(v.shape[0] for v in views)
+    canvas_h = max_h + 2 * pad
+    canvas_w = sum(v.shape[1] for v in views) + pad * (len(views) + 1)
+    canvas = np.full((canvas_h, canvas_w, 3), 30, dtype=np.uint8)
+
+    x = pad
+    for v in views:
+        h, w = v.shape[:2]
+        y = pad + (max_h - h) // 2
+        canvas[y : y + h, x : x + w] = v
+        x += w + pad
+
+    return Image.fromarray(canvas)
 
 
 def _text_height(draw: ImageDraw.ImageDraw, text: str) -> int:
@@ -49,11 +116,11 @@ def _shape_mask(block_id: str) -> np.ndarray | None:
     States are in design space: north = +Y, east = +X. Missing states default to a bottom slab or
     bottom stairs facing north.
     """
-    base, _, rest = block_id.partition("[")
+    base = blocklib.base_id(block_id)
     is_slab, is_stairs = base.endswith("_slab"), base.endswith("_stairs")
     if not (is_slab or is_stairs):
         return None
-    states = dict(kv.split("=", 1) for kv in rest.rstrip("]").split(",") if "=" in kv)
+    states = blocklib.states(block_id)
     mask = np.zeros((2, 2, 2), dtype=bool)
     if is_slab:
         kind = states.get("type")
@@ -99,26 +166,35 @@ def _upsample_shapes(grid: np.ndarray, palette: list[str]) -> np.ndarray | None:
     return big
 
 
-def _draw_face(draw: ImageDraw.ImageDraw, poly: list, fill, outl, a: int, b: int, half: bool) -> None:
-    """Fill a face and outline it; on a 2x grid only along the edges that lie on whole-block boundaries.
-
-    a, b are the cell coordinates along the face's two axes (the face is poly[0] + edges along a, then b).
-    """
-    if not half:
-        draw.polygon(poly, fill=fill, outline=outl)
-        return
-    draw.polygon(poly, fill=fill)
-    if outl:
-        k = (0, 1, 3, 2)[2 * (b & 1) + (a & 1)]  # the corner of this face that is a block corner
-        draw.line([poly[k - 1], poly[k], poly[(k + 1) % 4]], fill=outl)
+# Corners of a cube's three visible faces around its front bottom corner (u right, v down), in units of the cell size.
+_FACES = {
+    "top": ((0, -1), (1, -1.5), (0, -2), (-1, -1.5)),
+    "left": ((0, 0), (-1, -0.5), (-1, -1.5), (0, -1)),
+    "front": ((0, 0), (1, -0.5), (1, -1.5), (0, -1)),
+}
+_SHADE = {"top": 1.0, "left": 0.8, "front": 0.65}
+_OUTLINE_SHADE = 0.5
+_PIXELS_AT_ONCE = 4_000_000  # caps the memory while drawing
 
 
-def _render_blocks_view(
-    grid: np.ndarray,
-    palette_rgb: list[tuple[int, int, int]],
-    s: float,
-    half: bool = False,
-) -> Image.Image:
+@functools.lru_cache(maxsize=512)
+def _face_sprite(face: str, s: float, fu: float, fv: float, outline: bool, half: bool, corner: int) -> np.ndarray:
+    """The pixels of one face as rows (du, dv, is outline), relative to the whole part of its position;
+    fu and fv are the fractions. On a 2x grid (half) only the edges on whole-block borders are outlined:
+    corner says which corner of the face is the block's corner."""
+    pad = int(2 * s) + 2
+    img = Image.new("L", (2 * pad + 1, 2 * pad + 1), 0)
+    draw = ImageDraw.Draw(img)
+    poly = [(pad + fu + u * s, pad + fv + v * s) for u, v in _FACES[face]]
+    draw.polygon(poly, fill=1, outline=2 if outline and not half else 1)
+    if outline and half:
+        draw.line([poly[corner - 1], poly[corner], poly[(corner + 1) % 4]], fill=2)
+    pixels = np.asarray(img)
+    dv, du = np.nonzero(pixels)
+    return np.stack([du - pad, dv - pad, pixels[dv, du] == 2], axis=1)
+
+
+def _render_blocks_view(grid: np.ndarray, palette_rgb: np.ndarray, s: float, half: bool = False) -> Image.Image:
     """Render a single 2:1 dimetric view of a block grid.
 
     half: the grid is a 2x upsample from _upsample_shapes (s is the size of a sub-cell).
@@ -127,68 +203,65 @@ def _render_blocks_view(
     if X == 0 or Y == 0 or Z == 0:
         return Image.new("RGB", (1, 1), BG_COLOR)
 
-    solid = grid > 0
+    solid = np.pad(grid > 0, 1)
+    here = solid[1:-1, 1:-1, 1:-1]
+    visible = {
+        "top": here & ~solid[1:-1, 1:-1, 2:],
+        "left": here & ~solid[:-2, 1:-1, 1:-1],
+        "front": here & ~solid[1:-1, :-2, 1:-1],
+    }
+    width = max(1, int(math.ceil((X + Y) * s))) + 1
+    height = max(1, int(math.ceil((0.5 * (X + Y) + Z) * s))) + 1
+    outline = s * (2 if half else 1) >= 4
 
-    top_vis = np.zeros_like(solid, dtype=bool)
-    top_vis[:, :, -1] = solid[:, :, -1]
-    if Z > 1:
-        top_vis[:, :, :-1] = solid[:, :, :-1] & ~solid[:, :, 1:]
+    # Every visible face: which pixels it covers, in which of the colours below, and how near it is.
+    colours = np.concatenate(
+        [np.clip(np.rint(palette_rgb * shade), 0, 255) for shade in (*_SHADE.values(), _OUTLINE_SHADE)]
+        + [np.array([BG_COLOR])]
+    ).astype(np.uint8)
+    n = len(palette_rgb)
+    corners = np.array([0, 1, 3, 2])  # by 2 * (b & 1) + (a & 1), a and b being the face's two axes
+    order, sprite_of, pos, colour = [], [], [], []
+    sprites: list[np.ndarray] = []
+    for f, (face, mask) in enumerate(visible.items()):
+        x, y, z = np.nonzero(mask)
+        if len(x) == 0:
+            continue
+        u = (x - y + Y) * s
+        v = (0.5 * (X + Y) + Z) * s - ((x + y) * 0.5 + z) * s
+        a, b = {"top": (x, y), "left": (y, z), "front": (x, z)}[face]
+        corner = corners[2 * (b & 1) + (a & 1)] if half else np.zeros(len(x), dtype=int)
+        iu, iv = np.floor(u).astype(int), np.floor(v).astype(int)
+        # Positions are whole quarters of a pixel, so there are at most 64 different sprites.
+        kind = ((u - iu) * 4).astype(int) * 16 + ((v - iv) * 4).astype(int) * 4 + corner
+        used = np.flatnonzero(np.bincount(kind, minlength=64))
+        number = np.zeros(64, dtype=int)
+        number[used] = len(sprites) + np.arange(len(used))
+        sprite_of.append(number[kind])
+        sprites += [_face_sprite(face, s, k // 16 / 4, k // 4 % 4 / 4, outline, half, k % 4) for k in used.tolist()]
+        pos.append(iv * width + iu)
+        colour.append(grid[x, y, z].astype(int) + f * n)
+        order.append((z - x - y) * 3 + f)  # nearer cells later; one cell's faces in this order
+    if not order:
+        return Image.new("RGB", (width, height), BG_COLOR)
 
-    left_vis = np.zeros_like(solid, dtype=bool)
-    left_vis[0, :, :] = solid[0, :, :]
-    if X > 1:
-        left_vis[1:, :, :] = solid[1:, :, :] & ~solid[:-1, :, :]
-
-    front_vis = np.zeros_like(solid, dtype=bool)
-    front_vis[:, 0, :] = solid[:, 0, :]
-    if Y > 1:
-        front_vis[:, 1:, :] = solid[:, 1:, :] & ~solid[:, :-1, :]
-
-    any_vis = top_vis | left_vis | front_vis
-    xs, ys, zs = np.nonzero(any_vis)
-
-    view_w = max(1, int(math.ceil((X + Y) * s))) + 1
-    view_h = max(1, int(math.ceil((0.5 * (X + Y) + Z) * s))) + 1
-    img = Image.new("RGB", (view_w, view_h), BG_COLOR)
-    if len(xs) == 0:
-        return img
-
-    depths = xs + ys - zs
-    order = np.argsort(-depths)
-    xs, ys, zs = xs[order], ys[order], zs[order]
-    vals = grid[xs, ys, zs]
-    tv, lv, fv = top_vis[xs, ys, zs], left_vis[xs, ys, zs], front_vis[xs, ys, zs]
-
-    draw = ImageDraw.Draw(img)
-    offset_u = Y * s
-    offset_v = (0.5 * (X + Y) + Z) * s
-
-    top_cols = [tuple(min(255, max(0, int(round(c * 1.0)))) for c in col) for col in palette_rgb]
-    left_cols = [tuple(min(255, max(0, int(round(c * 0.8)))) for c in col) for col in palette_rgb]
-    front_cols = [tuple(min(255, max(0, int(round(c * 0.65)))) for c in col) for col in palette_rgb]
-    outl_cols = (
-        [tuple(min(255, max(0, int(round(c * 0.5)))) for c in col) for col in palette_rgb]
-        if s * (2 if half else 1) >= 4
-        else None
-    )
-
-    for x, y, z, val, t, l, f in zip(xs, ys, zs, vals, tv, lv, fv):
-        v_idx = val if val < len(palette_rgb) else 0
-        u0 = (x - y) * s + offset_u
-        v0 = -((x + y) * 0.5 + z) * s + offset_v
-        outl = outl_cols[v_idx] if outl_cols else None
-
-        if t:
-            poly_t = [(u0, v0 - s), (u0 + s, v0 - 1.5 * s), (u0, v0 - 2 * s), (u0 - s, v0 - 1.5 * s)]
-            _draw_face(draw, poly_t, top_cols[v_idx], outl, x, y, half)
-        if l:
-            poly_l = [(u0, v0), (u0 - s, v0 - 0.5 * s), (u0 - s, v0 - 1.5 * s), (u0, v0 - s)]
-            _draw_face(draw, poly_l, left_cols[v_idx], outl, y, z, half)
-        if f:
-            poly_f = [(u0, v0), (u0 + s, v0 - 0.5 * s), (u0 + s, v0 - 1.5 * s), (u0, v0 - s)]
-            _draw_face(draw, poly_f, front_cols[v_idx], outl, x, z, half)
-
-    return img
+    drawn = np.argsort(np.concatenate(order), kind="stable")
+    sprite_of, pos, colour = (np.concatenate(q)[drawn] for q in (sprite_of, pos, colour))
+    most = max(len(sprite) for sprite in sprites)
+    size = width * height
+    # Sprites as equal rows of pixel offsets, filled up with offsets that land on a spare pixel at the end.
+    offsets = np.full((len(sprites), most), 2 * size)
+    lines = np.zeros((len(sprites), most), dtype=bool)
+    for i, sprite in enumerate(sprites):
+        offsets[i, : len(sprite)] = sprite[:, 1] * width + sprite[:, 0]
+        lines[i, : len(sprite)] = sprite[:, 2] != 0
+    canvas = np.full(size + 1, 4 * n)
+    step = max(1, _PIXELS_AT_ONCE // most)
+    for i in range(0, len(pos), step):
+        kind, c = sprite_of[i : i + step], colour[i : i + step, None]
+        pixels = np.minimum(pos[i : i + step, None] + offsets[kind], size)
+        canvas[pixels] = np.where(lines[kind], c % n + 3 * n, c)  # a pixel drawn twice keeps the last face
+    return Image.fromarray(colours[canvas[:size]].reshape(height, width, 3))
 
 
 def blocks_png(grid: np.ndarray, palette: list[str]) -> bytes:
@@ -201,13 +274,7 @@ def blocks_png(grid: np.ndarray, palette: list[str]) -> bytes:
     span_v = max(0.5 * (X + Y) + Z, 1.0)
     s = max(1, min(int(800 / span_u), int(800 / span_v)))
 
-    palette_rgb: list[tuple[int, int, int]] = []
-    for i, block_id in enumerate(palette):
-        if i == 0 or block_id == "minecraft:air":
-            palette_rgb.append(BG_COLOR)
-        else:
-            base_id = block_id.split("[", 1)[0]
-            palette_rgb.append(build.block_color(base_id))
+    palette_rgb = palette_colours(palette)
 
     # Slabs and stairs: draw from a 2x grid at half the pixel size. Too small to show at s == 1.
     big = _upsample_shapes(grid, palette) if s >= 2 else None
@@ -218,17 +285,14 @@ def blocks_png(grid: np.ndarray, palette: list[str]) -> bytes:
         view_fl = _render_blocks_view(big, palette_rgb, s / 2, half=True)
         view_br = _render_blocks_view(big[::-1, ::-1, :], palette_rgb, s / 2, half=True)
 
-    clean_palette = [b.split("[", 1)[0] for b in palette]
-    strip_bytes = build.preview_png(grid, clean_palette)
-    strip_img = Image.open(io.BytesIO(strip_bytes))
+    strip_img = orthographic(grid, palette)
 
     top_w = PAD + view_fl.width + PAD + view_br.width + PAD
     avail_w = top_w - 2 * PAD
     if strip_img.width > avail_w:
         scale = avail_w / strip_img.width
         new_h = max(1, int(round(strip_img.height * scale)))
-        resample = getattr(Image, "Resampling", Image).BILINEAR
-        strip_img = strip_img.resize((avail_w, new_h), resample)
+        strip_img = strip_img.resize((avail_w, new_h), Image.Resampling.BILINEAR)
 
     dummy = Image.new("RGB", (1, 1))
     d = ImageDraw.Draw(dummy)
@@ -258,9 +322,7 @@ def blocks_png(grid: np.ndarray, palette: list[str]) -> bytes:
     draw.text((x3, label2_y), "front / side / top", fill=LABEL_COLOR)
     canvas.paste(strip_img, (x3, img2_y))
 
-    buf = io.BytesIO()
-    canvas.save(buf, format="PNG")
-    return buf.getvalue()
+    return _png(canvas)
 
 
 def _render_mesh_view(
@@ -321,14 +383,13 @@ def _render_mesh_view(
     return img
 
 
-def mesh_png(stls: dict[str, Path], blocks: dict[str, str]) -> bytes:
-    """Render OpenSCAD meshes from front-left and back-right to PNG."""
-    loaded_tris: list[np.ndarray] = []
-    loaded_colors: list[np.ndarray] = []
-    for _name, m, rgb in _load_parts(stls, blocks):
-        tris = m.vertices[m.faces]
-        loaded_tris.append(tris)
-        loaded_colors.append(np.tile(np.array(rgb, dtype=np.float32), (len(tris), 1)))
+def mesh_png(meshes: Meshes, blocks: dict[str, str]) -> bytes:
+    """Render the meshes from front-left and back-right to PNG, each part in its block's colour."""
+    parts = [part for part in blocks if part in meshes]
+    loaded_tris = [meshes[part] for part in parts]
+    loaded_colors = [
+        np.tile(np.array(blocklib.block_color(blocks[part]), dtype=np.float32), (len(meshes[part]), 1)) for part in parts
+    ]
 
     dummy = Image.new("RGB", (1, 1))
     d = ImageDraw.Draw(dummy)
@@ -340,9 +401,7 @@ def mesh_png(stls: dict[str, Path], blocks: dict[str, str]) -> bytes:
         draw = ImageDraw.Draw(canvas)
         draw.text((PAD, PAD), "mesh front-left", fill=LABEL_COLOR)
         draw.text((200 + PAD, PAD), "mesh back-right", fill=LABEL_COLOR)
-        buf = io.BytesIO()
-        canvas.save(buf, format="PNG")
-        return buf.getvalue()
+        return _png(canvas)
 
     all_tris = np.vstack(loaded_tris)
     all_colors = np.vstack(loaded_colors)
@@ -394,22 +453,17 @@ def mesh_png(stls: dict[str, Path], blocks: dict[str, str]) -> bytes:
     canvas.paste(view_fl, (x1, img_y))
     canvas.paste(view_br, (x2, img_y))
 
-    buf = io.BytesIO()
-    canvas.save(buf, format="PNG")
-    return buf.getvalue()
+    return _png(canvas)
 
 
-def export_glb(stls: dict[str, Path], blocks: dict[str, str], path: Path | str) -> None:
-    """Export parts as a coloured glTF scene in GLB format."""
+def export_glb(meshes: Meshes, blocks: dict[str, str], path: Path) -> None:
+    """Export the parts as a coloured glTF scene in GLB format."""
     scene = trimesh.Scene()
-    for part_name, m, rgb in _load_parts(stls, blocks):
-        m = m.copy()
-        m.visual.vertex_colors = np.tile(np.array([*rgb, 255], dtype=np.uint8), (len(m.vertices), 1))
-        scene.add_geometry(m, node_name=part_name, geom_name=part_name)
-
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    data = scene.export(file_type="glb")
-    if isinstance(data, str):
-        data = data.encode("utf-8")
-    path.write_bytes(data)
+    for part, block in blocks.items():
+        if part in meshes:
+            tris = meshes[part]
+            mesh = trimesh.Trimesh(tris.reshape(-1, 3), np.arange(3 * len(tris)).reshape(-1, 3))  # merges the corners
+            colour = np.array([*blocklib.block_color(block), 255], dtype=np.uint8)
+            mesh.visual.vertex_colors = np.tile(colour, (len(mesh.vertices), 1))
+            scene.add_geometry(mesh, node_name=part, geom_name=part)
+    path.write_bytes(scene.export(file_type="glb"))

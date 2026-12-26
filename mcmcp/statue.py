@@ -10,10 +10,7 @@ import threading
 import time
 from typing import Any, Callable
 
-try:
-    from . import config
-except ImportError:
-    import config
+from . import config
 
 
 class StatueError(Exception):

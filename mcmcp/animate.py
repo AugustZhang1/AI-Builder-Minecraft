@@ -1,14 +1,16 @@
 """Animated construction helpers for !design: corner markers, scaffolding, and armor-stand crew."""
+from __future__ import annotations
+
+from collections.abc import Callable
 import logging
 import math
 import threading
 import time
-from typing import Any, Callable
 
-try:
-    from . import build, config
-except ImportError:
-    from mcmcp import build, config
+import numpy as np
+
+from . import build, config
+from .rcon import Rcon
 
 logger = logging.getLogger(__name__)
 
@@ -16,11 +18,13 @@ CREW_TAG = "mcmcp_crew"
 SURVEY_SECONDS = 2.0
 SCAFFOLD_SPACING = 8
 SCAFFOLD_LAYER_SECONDS = 0.1
+MAX_SCAFFOLD_SECONDS = 5  # for putting it up, and again for taking it down
 CREW_COLOURS = (0xD87F33, 0x835432, 0x3C44AA)  # orange, brown, blue workwear
 
 TILE_MAX = 8
-STEP_SECONDS = 0.2
-MAX_BUILD_SECONDS = 180
+STEP_SECONDS = 0.2      # one hop of every builder
+MAX_BUILD_SECONDS = 60  # builders carry more tiles per hop on big builds, to finish in about this time
+MAX_POOFS = 4           # particle clouds per landing
 MIN_CREW = 3
 MAX_CREW = 8
 TILES_PER_WORKER = 30
@@ -32,6 +36,15 @@ CREW_YAWS = {
     "north": 180,
     "east": -90,
 }
+
+
+def _send(rcon: Rcon, command: str) -> str:
+    """Runs a command of the animation. A failed one is logged and never stops a build."""
+    try:
+        return rcon.command(command)
+    except Exception as e:
+        logger.warning("Animation command failed: %s", e)
+        return ""
 
 
 def kill_crew_command() -> str:
@@ -61,7 +74,7 @@ def corner_particle_commands(
 class Survey:
     """Daemon thread that periodically sends survey commands (e.g. corner particles)."""
 
-    def __init__(self, rcon: Any, commands: list[str], interval: float = SURVEY_SECONDS) -> None:
+    def __init__(self, rcon: Rcon, commands: list[str], interval: float = SURVEY_SECONDS) -> None:
         self.rcon = rcon
         self.commands = list(commands)
         self.interval = interval
@@ -77,10 +90,7 @@ class Survey:
 
     def _send_all(self) -> None:
         for cmd in self.commands:
-            try:
-                self.rcon.command(cmd)
-            except Exception as e:
-                logger.warning("Survey command failed: %s", e)
+            _send(self.rcon, cmd)
 
     def _run(self) -> None:
         self._send_all()
@@ -98,18 +108,9 @@ class Survey:
 def scaffold_columns(shape: tuple[int, int, int]) -> list[tuple[int, int]]:
     """Design (x, y) cells on the ring 1 block outside the grid footprint."""
     sx, sy, _sz = shape
-    cols: list[tuple[int, int]] = [
-        (-1, -1),
-        (sx, -1),
-        (-1, sy),
-        (sx, sy),
-    ]
-    for x in range(-1, sx + 1, SCAFFOLD_SPACING):
-        cols.append((x, -1))
-        cols.append((x, sy))
-    for y in range(-1, sy + 1, SCAFFOLD_SPACING):
-        cols.append((-1, y))
-        cols.append((sx, y))
+    cols = [(-1, -1), (sx, -1), (-1, sy), (sx, sy)]
+    cols += [(x, y) for x in range(-1, sx + 1, SCAFFOLD_SPACING) for y in (-1, sy)]
+    cols += [(x, y) for y in range(-1, sy + 1, SCAFFOLD_SPACING) for x in (-1, sx)]
     return list(dict.fromkeys(cols))
 
 
@@ -118,7 +119,7 @@ class Scaffold:
 
     def __init__(
         self,
-        rcon: Any,
+        rcon: Rcon,
         dim: str,
         origin: tuple[int, int, int],
         facing: str,
@@ -130,64 +131,31 @@ class Scaffold:
         self.facing = facing
         self.shape = shape
         self.columns: list[tuple[int, int]] = []
+        steps = MAX_SCAFFOLD_SECONDS / SCAFFOLD_LAYER_SECONDS
+        self.layers = max(1, math.ceil(shape[2] / steps))  # how many go up or down at a time
+
+    def _fill(self, box: tuple[int, int, int, int, int, int], block: str, replace: str) -> str:
+        """Fills a box of design cells where the block to replace is."""
+        corners = build.box_to_world((*box, 0), self.shape[0], self.origin, self.facing, config.GAP)
+        return _send(self.rcon, f"execute in {self.dim} run fill {' '.join(map(str, corners))} {block} replace {replace}")
 
     def raise_(self, wait: Callable[[float], bool]) -> None:
-        """Raise scaffolding columns bottom-up after verifying foundations."""
-        sx, _sy, sz = self.shape
-        candidates = scaffold_columns(self.shape)
+        """Raise scaffolding columns bottom-up where they have ground to stand on."""
         self.columns = []
-
-        for col_x, col_y in candidates:
-            wx, wy, wz = build.to_world(col_x, col_y, 0, sx, self.origin, self.facing, config.GAP)
-            check_cmd = f"execute in {self.dim} if block {wx} {wy - 1} {wz} #minecraft:replaceable"
-            try:
-                reply = self.rcon.command(check_cmd)
-            except Exception as e:
-                logger.warning("Scaffold check failed: %s", e)
-                continue
-            if reply.startswith("Test passed"):
-                continue
-
-            fill_air_cmd = (
-                f"execute in {self.dim} run fill {wx} {wy} {wz} {wx} {wy} {wz} "
-                f"minecraft:scaffolding[distance=0] replace minecraft:air"
-            )
-            try:
-                reply = self.rcon.command(fill_air_cmd)
-            except Exception as e:
-                logger.warning("Scaffold fill air failed: %s", e)
-                reply = ""
-
-            if not reply.startswith("Successfully filled"):
-                fill_grass_cmd = (
-                    f"execute in {self.dim} run fill {wx} {wy} {wz} {wx} {wy} {wz} "
-                    f"minecraft:scaffolding[distance=0] replace minecraft:short_grass"
-                )
-                try:
-                    reply = self.rcon.command(fill_grass_cmd)
-                except Exception as e:
-                    logger.warning("Scaffold fill grass failed: %s", e)
-                    reply = ""
-                if not reply.startswith("Successfully filled"):
-                    continue
-
-            self.columns.append((col_x, col_y))
-
-        if not self.columns:
-            return
-
-        for z in range(1, sz):
-            for col_x, col_y in self.columns:
-                wx, wy, wz = build.to_world(col_x, col_y, z, sx, self.origin, self.facing, config.GAP)
-                cmd = (
-                    f"execute in {self.dim} run fill {wx} {wy} {wz} {wx} {wy} {wz} "
-                    f"minecraft:scaffolding[distance=0] replace minecraft:air"
-                )
-                try:
-                    self.rcon.command(cmd)
-                except Exception as e:
-                    logger.warning("Scaffold raise layer failed: %s", e)
-
+        for x, y in scaffold_columns(self.shape):
+            wx, wy, wz = build.to_world(x, y, 0, self.shape[0], self.origin, self.facing, config.GAP)
+            ground = _send(self.rcon, f"execute in {self.dim} if block {wx} {wy - 1} {wz} #minecraft:replaceable")
+            if ground.startswith("Test passed"):
+                continue  # nothing to stand on
+            for free in ("minecraft:air", "minecraft:short_grass"):
+                if self._fill((x, y, 0, x, y, 0), "minecraft:scaffolding[distance=0]", free).startswith("Successfully"):
+                    self.columns.append((x, y))
+                    break
+        top = self.shape[2] - 1
+        for z in range(1, top + 1, self.layers) if self.columns else ():
+            for x, y in self.columns:
+                box = (x, y, z, x, y, min(top, z + self.layers - 1))
+                self._fill(box, "minecraft:scaffolding[distance=0]", "minecraft:air")
             if wait(SCAFFOLD_LAYER_SECONDS):
                 return
 
@@ -196,62 +164,28 @@ class Scaffold:
         if not self.columns:
             return
         sx, sy, sz = self.shape
-
-        def _line_fill(p1: tuple[int, int, int], p2: tuple[int, int, int]) -> str:
-            w1x, w1y, w1z = build.to_world(p1[0], p1[1], p1[2], sx, self.origin, self.facing, config.GAP)
-            w2x, w2y, w2z = build.to_world(p2[0], p2[1], p2[2], sx, self.origin, self.facing, config.GAP)
-            x1, x2 = min(w1x, w2x), max(w1x, w2x)
-            y1, y2 = min(w1y, w2y), max(w1y, w2y)
-            z1, z2 = min(w1z, w2z), max(w1z, w2z)
-            return (
-                f"execute in {self.dim} run fill {x1} {y1} {z1} {x2} {y2} {z2} "
-                f"minecraft:air replace minecraft:scaffolding"
-            )
-
-        for z in range(sz - 1, 0, -1):
-            lines = [
-                ((-1, -1, z), (sx, -1, z)),
-                ((-1, sy, z), (sx, sy, z)),
-                ((-1, -1, z), (-1, sy, z)),
-                ((sx, -1, z), (sx, sy, z)),
-            ]
-            for p1, p2 in lines:
-                cmd = _line_fill(p1, p2)
-                try:
-                    self.rcon.command(cmd)
-                except Exception as e:
-                    logger.warning("Scaffold lower layer fill failed: %s", e)
+        for z in range(sz - 1, -1, -self.layers):
+            low = max(0, z - self.layers + 1)
+            for x1, y1, x2, y2 in ((-1, -1, sx, -1), (-1, sy, sx, sy), (-1, -1, -1, sy), (sx, -1, sx, sy)):
+                self._fill((x1, y1, low, x2, y2, z), "minecraft:air", "minecraft:scaffolding")
             time.sleep(SCAFFOLD_LAYER_SECONDS)
-
-        for col_x, col_y in self.columns:
-            wx, wy, wz = build.to_world(col_x, col_y, 0, sx, self.origin, self.facing, config.GAP)
-            cmd = (
-                f"execute in {self.dim} run fill {wx} {wy} {wz} {wx} {wy} {wz} "
-                f"minecraft:air replace minecraft:scaffolding"
-            )
-            try:
-                self.rcon.command(cmd)
-            except Exception as e:
-                logger.warning("Scaffold lower ground fill failed: %s", e)
 
 
 def tiles(boxes: list[build.Box]) -> list[build.Box]:
     """Cut placement boxes into 1-high tiles of at most TILE_MAX x TILE_MAX, sorted by z."""
-    result: list[build.Box] = []
-    for x1, y1, z1, x2, y2, z2, val in boxes:
-        for z in range(z1, z2 + 1):
-            for y in range(y1, y2 + 1, TILE_MAX):
-                ty2 = min(y + TILE_MAX - 1, y2)
-                for x in range(x1, x2 + 1, TILE_MAX):
-                    tx2 = min(x + TILE_MAX - 1, x2)
-                    result.append((x, y, z, tx2, ty2, z, val))
+    result = [
+        (x, y, z, min(x + TILE_MAX - 1, x2), min(y + TILE_MAX - 1, y2), z, val)
+        for x1, y1, z1, x2, y2, z2, val in boxes
+        for z in range(z1, z2 + 1)
+        for y in range(y1, y2 + 1, TILE_MAX)
+        for x in range(x1, x2 + 1, TILE_MAX)
+    ]
     return sorted(result, key=lambda b: b[2])
 
 
 def crew_size(n_tiles: int) -> int:
-    """Clamp ceil(n_tiles / TILES_PER_WORKER) between MIN_CREW and MAX_CREW."""
-    raw = math.ceil(n_tiles / TILES_PER_WORKER) if TILES_PER_WORKER > 0 else MIN_CREW
-    return max(MIN_CREW, min(MAX_CREW, raw))
+    """How many builders a build with this many tiles gets."""
+    return max(MIN_CREW, min(MAX_CREW, math.ceil(n_tiles / TILES_PER_WORKER)))
 
 
 def tile_top_centre(
@@ -261,11 +195,8 @@ def tile_top_centre(
     facing: str,
 ) -> tuple[float, float, float]:
     """World coordinate of the top centre of a 1-high design tile."""
-    w1x, wy1, w1z, w2x, wy2, w2z = build.box_to_world(tile, sx, origin, facing, config.GAP)
-    cx = (w1x + w2x) / 2.0 + 0.5
-    top_y = float(wy1 + 1)
-    cz = (w1z + w2z) / 2.0 + 0.5
-    return (cx, top_y, cz)
+    x1, y1, z1, x2, _, z2 = build.box_to_world(tile, sx, origin, facing, config.GAP)
+    return (x1 + x2) / 2.0 + 0.5, float(y1 + 1), (z1 + z2) / 2.0 + 0.5
 
 
 class Crew:
@@ -273,7 +204,7 @@ class Crew:
 
     def __init__(
         self,
-        rcon: Any,
+        rcon: Rcon,
         dim: str,
         player: str,
         origin: tuple[int, int, int],
@@ -286,52 +217,74 @@ class Crew:
         self.origin = origin
         self.facing = facing
         self.size = size
-        self.plot_size: int | None = None
-        self.positions: dict[int, tuple[float, float, float]] = {}
-        self.yaws: dict[int, float] = {}
-        self.summon_spots: dict[int, tuple[float, float, float]] = {}
-        self._arm_flipped: dict[int, bool] = {}
-        self._next_member: int = 0
-
-    def summon_pos(self, i: int, n: int, plot_size: int) -> tuple[float, float, float]:
-        """Design front edge (y = -2, z = 0) world position for member i of n."""
-        xi = int(round(i * (plot_size - 1) / (n - 1))) if n > 1 else 0
-        wx, wy, wz = build.to_world(xi, -2, 0, plot_size, self.origin, self.facing, config.GAP)
-        return (wx + 0.5, float(wy), wz + 0.5)
+        self.front_yaw = float(CREW_YAWS[facing])
+        self.spots: list[tuple[float, float, float]] = []      # where each member was summoned
+        self.positions: list[tuple[float, float, float]] = []  # where each member is
+        self.yaws: list[float] = []
+        self.arm_up: list[bool] = []
 
     def summon_command(self, i: int, x: float, y: float, z: float, yaw: float) -> str:
         """Command to summon armor stand for crew member i."""
-        c = CREW_COLOURS[i % len(CREW_COLOURS)]
-        marker_nbt = "Marker:1b," if CREW_MARKER else ""
+        colour = CREW_COLOURS[i % len(CREW_COLOURS)]
+
+        def clothes(dye: str) -> list[str]:
+            worn = f'count:1,components:{{"minecraft:dyed_color":{dye}}}'
+            return [f'{{id:"leather_{piece}",{worn}}}' for piece in ("boots", "leggings", "chestplate")]
+
+        old, new = clothes(f"{{rgb:{colour}}}"), clothes(str(colour))
+        head = f'{{id:"player_head",count:1,components:{{"minecraft:profile":{{name:"{self.player}"}}}}}}'
+        tool = '{id:"iron_pickaxe",count:1}'
         return (
-            f'execute in {self.dim} run summon minecraft:armor_stand {x} {y} {z} '
-            f'{{Tags:["{CREW_TAG}","{CREW_TAG}_{i}"],{marker_nbt}Invulnerable:1b,NoGravity:1b,ShowArms:1b,NoBasePlate:1b,DisabledSlots:4144959,Rotation:[{yaw}f,0f],'
-            f'ArmorItems:['
-            f'{{id:"minecraft:leather_boots",count:1,components:{{"minecraft:dyed_color":{{rgb:{c}}}}}}},'
-            f'{{id:"minecraft:leather_leggings",count:1,components:{{"minecraft:dyed_color":{{rgb:{c}}}}}}},'
-            f'{{id:"minecraft:leather_chestplate",count:1,components:{{"minecraft:dyed_color":{{rgb:{c}}}}}}},'
-            f'{{id:"minecraft:player_head",count:1,components:{{"minecraft:profile":{{name:"{self.player}"}}}}}}'
-            f'],'
-            f'HandItems:[{{id:"minecraft:iron_pickaxe",count:1}},{{}}]}}'
+            f"execute in {self.dim} run summon minecraft:armor_stand {x} {y} {z} "
+            f'{{Tags:["{CREW_TAG}","{CREW_TAG}_{i}"],{"Marker:1b," if CREW_MARKER else ""}Invulnerable:1b,NoGravity:1b,'
+            f"ShowArms:1b,NoBasePlate:1b,DisabledSlots:4144959,Rotation:[{yaw}f,0f],"
+            f"ArmorItems:[{','.join(old)},{head}],HandItems:[{tool},{{}}],"  # up to Minecraft 1.21.4
+            f"equipment:{{feet:{new[0]},legs:{new[1]},chest:{new[2]},head:{head},mainhand:{tool}}}}}"  # from 1.21.5
         )
 
-    def _summon_member(self, i: int, n: int, plot_size: int) -> None:
-        pos = self.summon_pos(i, n, plot_size)
-        yaw = float(CREW_YAWS.get(self.facing, 0))
-        self.positions[i] = pos
-        self.summon_spots[i] = pos
-        self.yaws[i] = yaw
-        cmd = self.summon_command(i, pos[0], pos[1], pos[2], yaw)
-        try:
-            self.rcon.command(cmd)
-        except Exception as e:
-            logger.warning("Crew summon failed for member %d: %s", i, e)
+    def summon(self, plot_size: int, size: int | None = None) -> None:
+        """Summon crew members facing the build along the front of the plot (more of them, if there are
+        some already)."""
+        self.size = size or self.size
+        for i in range(len(self.spots), self.size):
+            x = round(i * (plot_size - 1) / (self.size - 1)) if self.size > 1 else 0
+            wx, wy, wz = build.to_world(x, -2, 0, plot_size, self.origin, self.facing, config.GAP)
+            spot = (wx + 0.5, float(wy), wz + 0.5)
+            self.spots.append(spot)
+            self.positions.append(spot)
+            self.yaws.append(self.front_yaw)
+            self.arm_up.append(False)
+            _send(self.rcon, self.summon_command(i, *spot, self.front_yaw))
 
-    def summon(self, plot_size: int) -> None:
-        """Summon crew members facing the build along the front of the plot."""
-        self.plot_size = plot_size
-        for i in range(self.size):
-            self._summon_member(i, self.size, plot_size)
+    def _move(self, i: int, spot: tuple[float, float, float]) -> None:
+        self.positions[i] = spot
+        x, y, z = spot
+        _send(self.rcon, f"execute in {self.dim} run tp @e[tag={CREW_TAG}_{i},limit=1] {x} {y} {z} {self.yaws[i]} 0")
+
+    def _pose(self, i: int, pose: str) -> None:
+        _send(self.rcon, f"execute in {self.dim} run data merge entity @e[tag={CREW_TAG}_{i},limit=1] {{Pose:{{{pose}}}}}")
+
+    def _poof(self, spot: tuple[float, float, float]) -> None:
+        x, y, z = spot
+        _send(self.rcon, f"execute in {self.dim} run particle minecraft:poof {x} {y} {z} 0.4 0.4 0.4 0.02 8")
+
+    def _land(self, i: int, job: list[build.Box], centres: np.ndarray, place_one: Callable[[build.Box], int]) -> int:
+        """Member i comes down on the first tile of its job and places all of them."""
+        self._move(i, tuple(centres[0].tolist()))
+        placed = sum(place_one(tile) for tile in job)
+        for spot in centres[:MAX_POOFS].tolist():
+            self._poof(tuple(spot))
+        self._pose(i, f"RightArm:[{-40 if self.arm_up[i] else -110}f,0f,0f]")
+        self.arm_up[i] = not self.arm_up[i]
+        return placed
+
+    def _lift(self, i: int, target: np.ndarray) -> None:
+        """Member i hops halfway to its next tile, turned toward it."""
+        x, y, z = self.positions[i]
+        tx, ty, tz = target.tolist()
+        if (tx, tz) != (x, z):
+            self.yaws[i] = math.degrees(math.atan2(x - tx, tz - z)) + 0.0
+        self._move(i, ((x + tx) / 2, max(y, ty) + 1.0, (z + tz) / 2))
 
     def build(
         self,
@@ -340,188 +293,42 @@ class Crew:
         place_one: Callable[[build.Box], int],
         wait: Callable[[float], bool],
     ) -> bool:
-        """Animate cartoon crew placing tiles layer by layer. Returns True if stopped."""
-        sx, sy, sz = shape
-        plot_sz = self.plot_size if self.plot_size is not None else sx
+        """The whole crew places the boxes tile by tile, layer by layer. In every step each member lands
+        with its tiles and hops toward the nearest ones left. Returns True if stopped."""
+        todo = tiles(boxes)
+        self.summon(shape[0], max(self.size, crew_size(len(todo))))
+        batch = max(1, math.ceil(len(todo) * STEP_SECONDS / MAX_BUILD_SECONDS / self.size))  # tiles per hop
+        centres = np.array([tile_top_centre(t, shape[0], self.origin, self.facing) for t in todo]).reshape(-1, 3)
+        layer = np.array([t[2] for t in todo])
+        left = np.arange(len(todo))
+        jobs: list[tuple[int, np.ndarray]] = []  # (member, its tiles), in the air
 
-        # 1. ts = tiles(boxes). Summon extra members so crew has crew_size(len(ts)) members
-        ts = tiles(boxes)
-        needed = crew_size(len(ts))
-        if needed > self.size:
-            for i in range(self.size, needed):
-                self._summon_member(i, needed, plot_sz)
-            self.size = needed
-
-        # Ensure initial member positions if summon was not called
-        yaw_initial = float(CREW_YAWS.get(self.facing, 0))
-        for i in range(self.size):
-            if i not in self.positions:
-                pos = self.summon_pos(i, self.size, plot_sz)
-                self.positions[i] = pos
-                self.summon_spots[i] = pos
-                self.yaws[i] = yaw_initial
-
-        # 2. batch = max(1, ceil(len(ts) * STEP_SECONDS / MAX_BUILD_SECONDS)): tiles per job.
-        batch = max(1, math.ceil(len(ts) * STEP_SECONDS / MAX_BUILD_SECONDS))
-
-        # 3. Group tiles by layer (z). Loop in steps.
-        layers: dict[int, list[build.Box]] = {}
-        for t in ts:
-            layers.setdefault(t[2], []).append(t)
-        layer_keys = sorted(layers.keys())
-        current_layer_idx = 0
-
-        air_job: tuple[int, list[build.Box], tuple[float, float, float]] | None = None
-
-        while True:
-            step_start = time.monotonic()
-            blocks_placed_this_step = 0
-
-            # (a) LAND: if a job is in the air (member i, list of tiles):
-            if air_job is not None:
-                member_i, job_tiles, (lx, ly, lz) = air_job
-                yaw = self.yaws[member_i]
-
-                tp_land_cmd = (
-                    f"execute in {self.dim} run tp @e[tag={CREW_TAG}_{member_i},limit=1] "
-                    f"{lx} {ly} {lz} {yaw} 0"
-                )
-                try:
-                    self.rcon.command(tp_land_cmd)
-                except Exception as e:
-                    logger.warning("Crew land tp failed: %s", e)
-
-                for tile in job_tiles:
-                    blocks_placed_this_step += place_one(tile)
-
-                for tile in job_tiles:
-                    tcx, tcy, tcz = tile_top_centre(tile, sx, self.origin, self.facing)
-                    poof_cmd = (
-                        f"execute in {self.dim} run particle minecraft:poof "
-                        f"{tcx} {tcy} {tcz} 0.4 0.4 0.4 0.02 8"
-                    )
-                    try:
-                        self.rcon.command(poof_cmd)
-                    except Exception as e:
-                        logger.warning("Crew poof particle failed: %s", e)
-
-                is_flipped = self._arm_flipped.get(member_i, False)
-                arm_pose = "[-40f,0f,0f]" if is_flipped else "[-110f,0f,0f]"
-                self._arm_flipped[member_i] = not is_flipped
-                data_cmd = (
-                    f"execute in {self.dim} run data merge entity @e[tag={CREW_TAG}_{member_i},limit=1] "
-                    f"{{Pose:{{RightArm:{arm_pose}}}}}"
-                )
-                try:
-                    self.rcon.command(data_cmd)
-                except Exception as e:
-                    logger.warning("Crew arm merge failed: %s", e)
-
-                self.positions[member_i] = (lx, ly, lz)
-                air_job = None
-
-            # (b) LIFT: if current layer has no tiles left, move on to next layer
-            while current_layer_idx < len(layer_keys) and not layers[layer_keys[current_layer_idx]]:
-                current_layer_idx += 1
-
-            if current_layer_idx < len(layer_keys):
-                cur_tiles = layers[layer_keys[current_layer_idx]]
-                member_i = self._next_member
-                self._next_member = (self._next_member + 1) % self.size
-                mx, my, mz = self.positions[member_i]
-
-                def _dist_sq(tile: build.Box) -> float:
-                    tcx, tcy, tcz = tile_top_centre(tile, sx, self.origin, self.facing)
-                    return (tcx - mx) ** 2 + (tcy - my) ** 2 + (tcz - mz) ** 2
-
-                cur_tiles.sort(key=_dist_sq)
-                job_tiles = cur_tiles[:batch]
-                layers[layer_keys[current_layer_idx]] = cur_tiles[batch:]
-
-                first_tcx, first_tcy, first_tcz = tile_top_centre(job_tiles[0], sx, self.origin, self.facing)
-                dx = first_tcx - mx
-                dz = first_tcz - mz
-                if dx == 0 and dz == 0:
-                    yaw = self.yaws.get(member_i, float(CREW_YAWS.get(self.facing, 0)))
-                else:
-                    yaw = math.degrees(math.atan2(-dx, dz))
-                    if yaw == 0.0:
-                        yaw = 0.0
-                self.yaws[member_i] = yaw
-
-                mid_x = (mx + first_tcx) / 2.0
-                mid_y = max(my, first_tcy) + 1.0
-                mid_z = (mz + first_tcz) / 2.0
-
-                lift_tp_cmd = (
-                    f"execute in {self.dim} run tp @e[tag={CREW_TAG}_{member_i},limit=1] "
-                    f"{mid_x} {mid_y} {mid_z} {yaw} 0"
-                )
-                try:
-                    self.rcon.command(lift_tp_cmd)
-                except Exception as e:
-                    logger.warning("Crew lift tp failed: %s", e)
-
-                self.positions[member_i] = (mid_x, mid_y, mid_z)
-                air_job = (member_i, job_tiles, (first_tcx, first_tcy, first_tcz))
-
-            # (c) If nothing is in the air and no tiles are left, stop looping.
-            remaining_tiles = any(layers[k] for k in layer_keys[current_layer_idx:])
-            if air_job is None and not remaining_tiles:
-                break
-
-            # (d) Wait
-            elapsed = time.monotonic() - step_start
-            target_secs = max(STEP_SECONDS, blocks_placed_this_step / config.BLOCKS_PER_SECOND)
-            wait_secs = max(0.0, target_secs - elapsed)
-            if wait(wait_secs):
+        while len(left) or jobs:
+            started = time.monotonic()
+            placed = 0
+            for i, job in jobs:
+                placed += self._land(i, [todo[t] for t in job], centres[job], place_one)
+            jobs = []
+            for i in range(self.size):
+                if len(left) == 0:
+                    break
+                here = np.flatnonzero(layer[left] == layer[left[0]])  # the lowest layer with tiles left
+                distance = ((centres[left[here]] - self.positions[i]) ** 2).sum(axis=1)
+                nearest = here[np.argsort(distance, kind="stable")[:batch]]
+                jobs.append((i, left[nearest]))
+                left = np.delete(left, nearest)
+                self._lift(i, centres[jobs[-1][1][0]])
+            pause = max(STEP_SECONDS, placed / config.BLOCKS_PER_SECOND) - (time.monotonic() - started)
+            if wait(max(0.0, pause)):
                 return True
 
-        # 4. Finish (not stopped)
-        finish_yaw = CREW_YAWS.get(self.facing, 0)
-        for i in range(self.size):
-            spot = self.summon_spots.get(i)
-            if spot is None:
-                spot = self.summon_pos(i, self.size, plot_sz)
-                self.summon_spots[i] = spot
-            sp_x, sp_y, sp_z = spot
-            self.positions[i] = spot
-            self.yaws[i] = float(finish_yaw)
-
-            tp_cmd = (
-                f"execute in {self.dim} run tp @e[tag={CREW_TAG}_{i},limit=1] "
-                f"{sp_x} {sp_y} {sp_z} {finish_yaw} 0"
-            )
-            try:
-                self.rcon.command(tp_cmd)
-            except Exception as e:
-                logger.warning("Crew finish tp failed for member %d: %s", i, e)
-
-            cheer_cmd = (
-                f"execute in {self.dim} run data merge entity @e[tag={CREW_TAG}_{i},limit=1] "
-                f"{{Pose:{{RightArm:[-150f,0f,0f],LeftArm:[-150f,0f,0f]}}}}"
-            )
-            try:
-                self.rcon.command(cheer_cmd)
-            except Exception as e:
-                logger.warning("Crew cheer merge failed for member %d: %s", i, e)
-
-            poof_cmd = (
-                f"execute in {self.dim} run particle minecraft:poof "
-                f"{sp_x} {sp_y} {sp_z} 0.4 0.4 0.4 0.02 8"
-            )
-            try:
-                self.rcon.command(poof_cmd)
-            except Exception as e:
-                logger.warning("Crew finish poof failed for member %d: %s", i, e)
-
-        if wait(1.0):
-            return True
-        return False
+        for i, spot in enumerate(self.spots):  # back to the front, cheering
+            self.yaws[i] = self.front_yaw
+            self._move(i, spot)
+            self._pose(i, "RightArm:[-150f,0f,0f],LeftArm:[-150f,0f,0f]")
+            self._poof(spot)
+        return wait(1.0)
 
     def remove(self) -> None:
         """Kill all crew armor stands."""
-        try:
-            self.rcon.command(kill_crew_command())
-        except Exception as e:
-            logger.warning("Crew remove failed: %s", e)
+        _send(self.rcon, kill_crew_command())

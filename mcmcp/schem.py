@@ -7,10 +7,8 @@ import struct
 
 import numpy as np
 
-try:
-    from . import build
-except ImportError:
-    from mcmcp import build
+from . import build
+from .blocks import with_persistent_leaves
 
 
 def _name(name: str) -> bytes:
@@ -46,13 +44,16 @@ def _empty_list(kind: int = 10) -> bytes:
     return bytes((kind,)) + _int(0)
 
 
-def _varint(value: int) -> bytes:
-    result = bytearray()
-    while value >= 0x80:
-        result.append((value & 0x7F) | 0x80)
-        value >>= 7
-    result.append(value)
-    return bytes(result)
+def _varints(values: np.ndarray) -> bytes:
+    """Each value (n,) as a varint: 7 bits per byte, lowest first, the high bit set if more follow."""
+    if values.max(initial=0) < 0x80:
+        return values.astype(np.uint8).tobytes()
+    parts = values[:, None] >> np.arange(0, 35, 7)
+    follows = np.zeros(parts.shape, dtype=bool)
+    follows[:, :-1] = parts[:, 1:] > 0
+    used = np.ones(parts.shape, dtype=bool)
+    used[:, 1:] = parts[:, 1:] > 0
+    return ((parts & 0x7F) | follows * 0x80)[used].astype(np.uint8).tobytes()
 
 
 def write_schem(
@@ -73,31 +74,13 @@ def write_schem(
         raise ValueError("schematic dimensions must be between 1 and 65535")
 
     stamped, stamped_palette = build.stamp_details(grid, palette, dboxes, preserve_states=True)
-    export_palette: list[str] = []
-    remap: dict[int, int] = {}
-    by_name: dict[str, int] = {}
-    for old, block in enumerate(stamped_palette):
-        block = build.with_persistent_leaves(block)
-        new = by_name.setdefault(block, len(export_palette))
-        if new == len(export_palette):
-            export_palette.append(block)
-        remap[old] = new
-    if "minecraft:air" not in by_name:
-        by_name["minecraft:air"] = len(export_palette)
-        export_palette.append("minecraft:air")
-
-    block_data = bytearray()
-    non_air = 0
-    for grid_z in range(sz):
-        for grid_y in range(sy - 1, -1, -1):
-            for grid_x in range(sx):
-                index = remap[int(stamped[grid_x, grid_y, grid_z])]
-                block_data.extend(_varint(index))
-                if export_palette[index] != "minecraft:air":
-                    non_air += 1
+    index: dict[str, int] = {}
+    remap = np.array([index.setdefault(with_persistent_leaves(b), len(index)) for b in stamped_palette])
+    air = index.setdefault("minecraft:air", len(index))
+    cells = remap[stamped.transpose(2, 1, 0)[:, ::-1]].ravel()
 
     palette_tag = _compound(
-        [_tag(3, block, _int(index)) for index, block in enumerate(export_palette)]
+        [_tag(3, block, _int(value)) for block, value in index.items()]
     )
     root = _compound(
         [
@@ -108,8 +91,8 @@ def write_schem(
             _tag(2, "Length", _short(sy)),
             _tag(11, "Offset", _int_array([0, 0, 0])),
             _tag(10, "Palette", palette_tag),
-            _tag(3, "PaletteMax", _int(len(export_palette))),
-            _tag(7, "BlockData", _byte_array(bytes(block_data))),
+            _tag(3, "PaletteMax", _int(len(index))),
+            _tag(7, "BlockData", _byte_array(_varints(cells))),
             _tag(9, "BlockEntities", _empty_list()),
             _tag(9, "Entities", _empty_list()),
             _tag(10, "Metadata", _compound([])),
@@ -119,4 +102,4 @@ def write_schem(
     destination.parent.mkdir(parents=True, exist_ok=True)
     with gzip.open(destination, "wb") as output:
         output.write(bytes((10,)) + _name("Schematic") + root)
-    return non_air
+    return int(np.count_nonzero(cells != air))

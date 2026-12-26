@@ -8,10 +8,7 @@ from typing import TypeAlias
 
 import numpy as np
 
-try:
-    from . import config
-except ImportError:
-    from mcmcp import config
+from . import config
 
 Box: TypeAlias = tuple[int, int, int, int, int, int, str]
 Design: TypeAlias = tuple[np.ndarray, list[str], list[Box]]

@@ -3,10 +3,10 @@ from __future__ import annotations
 
 import numpy as np
 
-try:
-    from . import build, llm
-except ImportError:
-    from mcmcp import build, llm
+from . import build
+from .blocks import set_state, with_persistent_leaves
+from .errors import LlmError
+from .replies import parse_edits
 
 Op = tuple[int, int, int, int, int, int, str]
 AIR = "minecraft:air"
@@ -21,18 +21,18 @@ def parse_ops(reply: str, shape: tuple[int, int, int]) -> list[Op]:
     """The edits of the last ```json block of the reply, checked and clipped to the shape.
     Doors become a lower and an upper op, leaves persistent. Raises EditError if the reply has no usable edits list."""
     try:
-        edits = llm.parse_interior(reply)
-    except llm.LlmError as exc:
+        edits = parse_edits(reply)
+    except LlmError as exc:
         raise EditError(str(exc)) from exc
     ops: list[Op] = []
     for x1, y1, z1, x2, y2, z2, block in edits:
         if block.split("[", 1)[0].endswith("_door"):
             if z1 + 1 >= shape[2]:  # the upper half would stick out
                 continue
-            ops.append((x1, y1, z1, x2, y2, z1, build.with_persistent_leaves(build._set_state(block, "half", "lower"))))
-            ops.append((x1, y1, z1 + 1, x2, y2, z1 + 1, build.with_persistent_leaves(build._set_state(block, "half", "upper"))))
+            ops.append((x1, y1, z1, x2, y2, z1, with_persistent_leaves(set_state(block, "half", "lower"))))
+            ops.append((x1, y1, z1 + 1, x2, y2, z1 + 1, with_persistent_leaves(set_state(block, "half", "upper"))))
         else:
-            ops.append((x1, y1, z1, x2, y2, z2, build.with_persistent_leaves(block)))
+            ops.append((x1, y1, z1, x2, y2, z2, with_persistent_leaves(block)))
     clipped: list[Op] = []
     for x1, y1, z1, x2, y2, z2, block in ops:
         lo = (max(0, x1), max(0, y1), max(0, z1))
@@ -79,12 +79,12 @@ def ghost_design(grid: np.ndarray, palette: list[str], changed: np.ndarray) -> t
     """The changed cells only, as a grid and palette of base ids for the hologram. 0 = nothing;
     a removed block (now air) shows as REMOVED_BLOCK."""
     ghost_palette = [AIR]
-    ghost = np.zeros(grid.shape, dtype=np.uint8)
+    index = np.zeros(len(palette), dtype=np.uint16)
     for value in np.unique(grid[changed]):
         base = palette[value].split("[", 1)[0]
         if base == AIR:
             base = REMOVED_BLOCK
         if base not in ghost_palette:
             ghost_palette.append(base)
-        ghost[changed & (grid == value)] = ghost_palette.index(base)
-    return ghost, ghost_palette
+        index[value] = ghost_palette.index(base)
+    return np.where(changed, index[grid], np.uint16(0)), ghost_palette

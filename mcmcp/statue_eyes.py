@@ -16,10 +16,7 @@ import numpy as np
 from PIL import Image
 import trimesh
 
-try:
-    from . import config, pixelart
-except ImportError:
-    from mcmcp import config, pixelart
+from . import blocks as blocklib, colours, config
 
 logger = logging.getLogger(__name__)
 
@@ -31,40 +28,49 @@ MODELS: dict[str, tuple[str, str, float]] = {
 _SESSION_CACHE: dict[str, Any] = {}
 
 
-def _get_texture_image(mesh: trimesh.Trimesh) -> Image.Image | None:
-    """Return PIL Image from TextureVisuals (baseColorTexture or image), or None."""
-    visual = getattr(mesh, "visual", None)
-    if visual is None:
+def _texture(mesh: trimesh.Trimesh) -> Image.Image | None:
+    """The colour texture of a mesh, if it has one and coordinates for it."""
+    if mesh.visual.kind != "texture" or mesh.visual.uv is None or len(mesh.visual.uv) == 0:
         return None
-    mat = getattr(visual, "material", None)
-    if mat is not None:
-        img = getattr(mat, "baseColorTexture", None) or getattr(mat, "image", None)
-        if img is not None:
-            return img
-    img = getattr(visual, "image", None)
-    if img is not None:
-        return img
-    return None
-
-
-def _get_vertex_colors(mesh: trimesh.Trimesh) -> np.ndarray | None:
-    """Return vertex colors array (N, 3+) if defined on ColorVisuals, or None."""
-    visual = getattr(mesh, "visual", None)
-    if visual is None:
-        return None
-    if visual.kind in ("vertex", "color") or isinstance(visual, trimesh.visual.ColorVisuals):
-        vc = getattr(visual, "vertex_colors", None)
-        if vc is not None and len(vc) > 0:
-            return np.asarray(vc)
-    return None
+    material = mesh.visual.material
+    return getattr(material, "baseColorTexture", None) or getattr(material, "image", None)
 
 
 def _has_color(mesh: trimesh.Trimesh) -> bool:
-    """True if mesh has either an image texture or explicit vertex colours."""
-    visual = getattr(mesh, "visual", None)
-    if visual is None or visual.kind is None:
-        return False
-    return _get_texture_image(mesh) is not None or _get_vertex_colors(mesh) is not None
+    """True if mesh has a texture, a material colour or colours of its own."""
+    return mesh.visual.kind is not None
+
+
+def surface_colours(mesh: trimesh.Trimesh, tri: np.ndarray, bary: np.ndarray) -> np.ndarray | None:
+    """The colour (n, 4: sRGB and opacity) of points on a mesh, given as triangle numbers and barycentric
+    coordinates: its texture, material colour or blended vertex colours. None if the mesh has none."""
+    if not _has_color(mesh):
+        return None
+    if mesh.visual.kind != "texture":
+        corners = np.asarray(mesh.visual.vertex_colors)[mesh.faces[tri]].astype(np.float32)
+        rgba = np.einsum("ij,ijk->ik", bary, corners)
+        return np.clip(np.rint(rgba), 0, 255).astype(np.uint8)
+
+    material, texture = mesh.visual.material, _texture(mesh)
+    if texture is None:
+        rgba = np.full((len(tri), 4), 255, np.uint8)
+    else:
+        pixels = np.asarray(texture.convert("RGBA"))
+        h, w = pixels.shape[:2]
+        uv = np.einsum("ij,ijk->ik", bary, mesh.visual.uv[mesh.faces[tri]])
+        row = np.minimum(((1.0 - uv[:, 1]) % 1.0 * h).astype(int), h - 1)
+        col = np.minimum((uv[:, 0] % 1.0 * w).astype(int), w - 1)
+        rgba = pixels[row, col]
+    factor = getattr(material, "baseColorFactor", None)
+    if factor is None and texture is None:
+        factor = getattr(material, "main_color", None)
+    if factor is not None and np.any(np.asarray(factor) != 255):  # glTF: a factor on the linear colour
+        light = colours.srgb_to_linear(rgba[:, :3]) * (np.asarray(factor, dtype=np.float64)[:3] / 255)
+        rgba = np.column_stack([np.rint(colours.linear_to_srgb(light)), rgba[:, 3]]).astype(np.uint8)
+    if str(getattr(material, "alphaMode", None) or "OPAQUE").upper() == "OPAQUE":
+        rgba = rgba.copy()
+        rgba[:, 3] = 255
+    return rgba
 
 
 def _overlap(
@@ -95,17 +101,8 @@ def _session(kind: str) -> Any:
             url,
             headers={"User-Agent": "mcmcp/1.0 (AI-Builder-Minecraft)"},
         )
-        resp = urllib.request.urlopen(req, timeout=120)
-        if hasattr(resp, "__enter__"):
-            with resp:
-                content = resp.read()
-        elif hasattr(resp, "read"):
-            content = resp.read()
-        else:
-            content = resp
-
-        with open(tmp_path, "wb") as f:
-            f.write(content)
+        with urllib.request.urlopen(req, timeout=120) as resp:
+            tmp_path.write_bytes(resp.read())
         os.replace(tmp_path, path)
 
     import onnxruntime
@@ -219,26 +216,6 @@ def _detect(
     return _yolo_post(out, conf, nms_iou, (old_w, old_h), (640, 640))
 
 
-def _colours(mesh: trimesh.Trimesh, tri: np.ndarray, pts: np.ndarray) -> np.ndarray | None:
-    """Colour of each point pts[i] on triangle tri[i]: the texture at its UV, or the blended vertex
-    colours. None if the mesh has neither."""
-    bary = trimesh.triangles.points_to_barycentric(mesh.triangles[tri], pts)
-    img_tex = _get_texture_image(mesh)
-    uv_arr = getattr(mesh.visual, "uv", None)
-    if img_tex is not None and uv_arr is not None and len(uv_arr) > 0:
-        tex = np.asarray(img_tex.convert("RGB"))
-        th, tw = tex.shape[:2]
-        uv = (uv_arr[mesh.faces[tri]] * bary[:, :, None]).sum(axis=1)
-        row = np.clip(((1.0 - (uv[:, 1] % 1.0)) * (th - 1)).astype(int), 0, th - 1)
-        col = np.clip(((uv[:, 0] % 1.0) * (tw - 1)).astype(int), 0, tw - 1)
-        return tex[row, col, :3]
-    vc = _get_vertex_colors(mesh)
-    if vc is None:
-        return None
-    cols = (vc[mesh.faces[tri]][:, :, :3].astype(np.float32) * bary[:, :, None]).sum(axis=1)
-    return np.clip(cols, 0, 255).astype(np.uint8)
-
-
 def _render(
     parts: list[trimesh.Trimesh],
     x0: float,
@@ -273,9 +250,7 @@ def _render(
         locs, ray_i, tri = part.ray.intersects_location(origins, dirs, multiple_hits=False)
         if len(ray_i) == 0:
             continue
-        rgb = _colours(part, tri, locs)
-        if rgb is None:
-            continue
+        rgb = surface_colours(part, tri, trimesh.triangles.points_to_barycentric(part.triangles[tri], locs))[:, :3]
         r = rows.ravel()[idx[ray_i]]
         c = cols.ravel()[idx[ray_i]]
         front = locs[:, 1] < depth[r, c]
@@ -305,7 +280,7 @@ def _paint(
     """
     grid = grid.copy()
     palette = list(palette)
-    blocks, labs = pixelart.get_palette_data()
+    blocks, labs = blocklib.common_blocks()
     n_painted = 0
     seen_columns: set[tuple[int, int]] = set()
     img_h, img_w = rgb2.shape[:2]
@@ -346,7 +321,7 @@ def _paint(
                 if len(pix) == 0:
                     continue
 
-                lab = pixelart.rgb_to_lab(pix)
+                lab = colours.rgb_to_lab(pix)
                 dark = lab[:, 0] < min(40.0, skin_lab[0] - 30.0)  # 40: the tested value for pale skin
                 dE = np.linalg.norm(lab - skin_lab, axis=1)
                 iris = (~dark) & (dE > 20.0)
@@ -366,9 +341,7 @@ def _paint(
                 else:
                     continue
 
-                chosen_lab = pixelart.rgb_to_lab(np.asarray(col_rgb, dtype=np.float64)[None])
-                b_idx = int(pixelart.find_nearest_palette(chosen_lab, labs)[0])
-                block_id = blocks[b_idx]
+                block_id = blocks[int(colours.nearest_rgb(col_rgb, labs)[0])]
 
                 if block_id in palette:
                     pal_idx = palette.index(block_id)
@@ -530,7 +503,7 @@ def paint_eyes(
 
             skin_rgb = np.median(skin_px, axis=0)
 
-        skin_lab = pixelart.rgb_to_lab(skin_rgb[None])[0]
+        skin_lab = colours.rgb_to_lab(skin_rgb[None])[0]
 
         # 6. Paint
         return _paint(grid_copy, palette_copy, rgb2, hit2, eye_boxes, skin_rgb, skin_lab, r2_x0, r2_z1, ppb2)
