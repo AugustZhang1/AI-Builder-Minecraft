@@ -9,3 +9,4 @@ work/
 server/
 statues/
 models/
+.pytest_cache/

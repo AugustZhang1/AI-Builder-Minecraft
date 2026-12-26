@@ -59,6 +59,7 @@ def _call(fn: Callable[..., None], player: str, *args) -> str:
         return "Invalid player name."
     if not _lock.acquire(blocking=False):
         return "A build is already running. Try again when it finishes, or call stop."
+    STOP.clear()
     _log.lines = []
     try:
         fn(_get_rcon(), player, *args)

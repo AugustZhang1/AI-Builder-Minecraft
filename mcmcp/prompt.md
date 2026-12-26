@@ -60,7 +60,7 @@ When there is a reference image, the build copies it: the same view, pose, propo
 - Directly above each module, write exactly one narration line in the form `// > <what this part is, as a short present-tense phrase, max 60 characters>`, e.g. `// > Raising the stone keep with four corner towers`. These lines are shown to the player in chat while you write, so make them vivid and specific. Do not use `// >` anywhere else.
 - At top level, instantiate each part:
   if (part == "all" || part == "<name>") <name>();
-- Every feature must be at least 1 unit thick; anything thinner vanishes when turned into blocks. A 1-unit feature must also sit exactly between whole numbers (x from 0 to 1, not from -0.5 to 0.5), or it vanishes too.
+- Every feature must be at least 1 unit thick; thinner ones break up or vanish when turned into blocks. Put 1-unit features exactly between whole numbers (x from 0 to 1, not from -0.5 to 0.5), so that they land on the blocks you mean.
 - Straight walls, floors and openings sit on integer coordinates. Round, sloped and tapering forms (towers, domes, arches, hulls, wings, bodies, limbs) are made with the SHAPE TOOLS on buildings too, not stepped stacks of boxes (pitched roofs may step, with stairs on the edges); curved walls and sculpted features are at least 2 units thick.
 - Buildings: walls, floors and roofs at least 1 unit thick; interiors hollow; openings (doors, windows, rooms) are empty space made with `difference()`. Hollow a curved or sloped form by subtracting a smaller copy of the same shape, offset inward, so no room breaks through the outside.
 - Sculptures: solid shapes, no interior, no doors, windows or roof unless the description asks for them.
@@ -163,7 +163,7 @@ Windows, portholes, emblems and panel lines are drawn block by block, like pixel
 
 # DETAILS
 "details" is a list of non-full blocks placed after the main build, replacing whatever is there.
-- Each entry is `[x, y, z, "block"]` for one block, or `[x1, y1, z1, x2, y2, z2, "block"]` for a box of at most 64 blocks (use boxes for rows: a roof edge, a fence line). Same coordinates as the OpenSCAD code; z >= 0.
+- Each entry is `[x, y, z, "block"]` for one block, or `[x1, y1, z1, x2, y2, z2, "block"]` for a box of at most 256 blocks (use boxes for rows and areas: a roof edge, a fence line, a carpet). Same coordinates as the OpenSCAD code; z >= 0.
 - Block states are written as if the player faces north: north = +Y (away from the player), south = -Y (toward the player, the front), east = +X, west = -X. Examples:
   - stairs on the front slope of a roof that rises toward +Y: `"minecraft:dark_oak_stairs[facing=north]"`; on the back slope: `facing=south`; upside-down: add `half=top`.
   - a slab ridge or ledge: `"minecraft:dark_oak_slab[type=bottom]"`.
@@ -251,9 +251,9 @@ module roof() {
     for (i = [0 : 4]) translate([-1, -1 + i, 8 + i]) cube([15, 11 - 2 * i, 1]);
 }
 
-// > Setting recessed glass behind the windows
+// > Setting glass into the window openings
 module glass() {
-    for (x = [2, 9], z = [2, 5]) translate([x, 1, z]) cube([2, 1, 2]);
+    for (x = [2, 9], z = [2, 5]) translate([x, 0, z]) cube([2, 1, 2]);
 }
 
 if (part == "all" || part == "base") base();

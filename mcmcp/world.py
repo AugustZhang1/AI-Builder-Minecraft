@@ -12,6 +12,7 @@ from . import build, config
 from .build import DetailBox
 from .rcon import Rcon
 
+
 def parse_pos_reply(reply: str) -> tuple[float, float, float]:
     """Extracts (x, y, z) position coordinates from a 'data get entity ... Pos' reply."""
     if "no entity was found" in reply.lower():

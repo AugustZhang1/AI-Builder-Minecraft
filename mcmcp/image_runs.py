@@ -31,7 +31,6 @@ Send = Callable[[str], Any]
 
 def run_pixelart(rcon: Rcon, player: str, source: str, width: int | None = None) -> None:
     """Builds a picture as a flat wall in front of the player."""
-    STOP.clear()
     start_time = time.time()
     send = lambda msg: send_message(rcon, player, msg, prefix="[pixelart]")
     try:
@@ -239,7 +238,6 @@ def run_statue(
     reference_url: str | None = None,
 ) -> None:
     """Makes a statue and shows it as a preview in front of the player."""
-    STOP.clear()
     send = lambda msg: send_message(rcon, player, msg, prefix="[statue]")
     key = player_key(player)
     try:

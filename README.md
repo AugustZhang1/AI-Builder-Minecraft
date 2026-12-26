@@ -244,6 +244,16 @@ Everything else is in `mcmcp/config.py`: the AI models, build size limits, place
 speed, banned blocks (fluids, TNT, falling blocks, portals, spawners...), and the
 defaults for the animation, review, best-of-two and statue options.
 
+## Tests
+
+```bash
+venv/bin/pip install pytest
+venv/bin/python -m pytest tests
+```
+
+They need no server, AI or Docker. One test renders with a real OpenSCAD and is skipped if
+none is installed.
+
 ## License
 
 MIT, see [LICENSE](LICENSE).

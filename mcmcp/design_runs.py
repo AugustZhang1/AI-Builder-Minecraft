@@ -34,7 +34,6 @@ def run_build(
     reply: a ready design, so the AI is not asked.
     best: two designs and the AI keeps the better one (default: the !designbest setting).
     preview: show a preview instead of building."""
-    STOP.clear()
     start_time = time.time()
     send = lambda msg: send_message(rcon, player, msg)
     key = player_key(player)
@@ -132,7 +131,6 @@ def _show_again(rcon: Rcon, player: str, design: Design) -> None:
 def run_fix(rcon: Rcon, player: str, changes: str) -> None:
     """Asks the AI to change the player's last design as they describe, then shows the new
     version as a preview where the old preview was (or where they stand)."""
-    STOP.clear()
     send = lambda msg: send_message(rcon, player, msg)
     key = player_key(player)
     try:
@@ -235,7 +233,6 @@ def furnish(
 
 def run_interior(rcon: Rcon, player: str, request: str) -> None:
     """Furnishes the inside of the player's last design and shows a preview."""
-    STOP.clear()
     send = lambda msg: send_message(rcon, player, msg)
     key = player_key(player)
     try:
@@ -280,7 +277,6 @@ def run_interior(rcon: Rcon, player: str, request: str) -> None:
 def run_place(rcon: Rcon, player: str) -> None:
     """Builds the player's last design: where their preview is, or else at their current
     position and facing."""
-    STOP.clear()
     start_time = time.time()
     key = player_key(player)
     try:

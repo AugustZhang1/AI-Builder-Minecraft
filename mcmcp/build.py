@@ -432,12 +432,14 @@ def box_to_world(
         max(w1_z, w2_z),
     )
 
+
 def detail_boxes(
     details: list[DetailBox | tuple[int, int, int, str]],
     offset: np.ndarray | tuple[int, int, int],
     shape: tuple[int, int, int],
 ) -> list[DetailBox]:
-    """Convert details to grid coordinates, drop out-of-bounds, expand doors, and apply persistent leaves."""
+    """Convert details to grid coordinates, cut to the grid and one block around it, expand doors, and
+    apply persistent leaves."""
     X, Y, Z = shape
     off_x, off_y, off_z = int(offset[0]), int(offset[1]), int(offset[2])
     result: list[DetailBox] = []
@@ -457,19 +459,23 @@ def detail_boxes(
         gx2 = int(x2) - off_x
         gy2 = int(y2) - off_y
         gz2 = int(z2) - off_z
+        gx1, gy1, gx2, gy2 = max(gx1, -1), max(gy1, -1), min(gx2, X), min(gy2, Y)
+        if gx1 > gx2 or gy1 > gy2:
+            continue
 
         base_id = block.split("[", 1)[0]
         if base_id.endswith("_door"):
             # Doors: bottom layer at gz1 with half=lower, upper layer at gz1+1 with half=upper.
             # z2 is ignored. If upper layer is outside z range [0, Z], drop the door.
-            if not (-1 <= gx1 and gx2 <= X and -1 <= gy1 and gy2 <= Y and 0 <= gz1 and gz1 + 1 <= Z):
+            if gz1 < 0 or gz1 + 1 > Z:
                 continue
             lower_b = blocklib.with_persistent_leaves(blocklib.set_state(block, "half", "lower"))
             upper_b = blocklib.with_persistent_leaves(blocklib.set_state(block, "half", "upper"))
             result.append((gx1, gy1, gz1, gx2, gy2, gz1, lower_b))
             result.append((gx1, gy1, gz1 + 1, gx2, gy2, gz1 + 1, upper_b))
         else:
-            if not (-1 <= gx1 and gx2 <= X and -1 <= gy1 and gy2 <= Y and 0 <= gz1 and gz2 <= Z):
+            gz1, gz2 = max(gz1, 0), min(gz2, Z)
+            if gz1 > gz2:
                 continue
             b = blocklib.with_persistent_leaves(block)
             result.append((gx1, gy1, gz1, gx2, gy2, gz2, b))

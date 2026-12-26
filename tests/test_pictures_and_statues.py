@@ -1,0 +1,145 @@
+import gzip
+import io
+
+import numpy as np
+from PIL import Image
+import pytest
+import trimesh
+
+from mcmcp import build, ghost, images, pixelart, preview, schem, statue_grid
+
+
+def png(image: Image.Image, kind="PNG", **options) -> bytes:
+    buffer = io.BytesIO()
+    image.save(buffer, kind, **options)
+    return buffer.getvalue()
+
+
+@pytest.fixture
+def sprite() -> Image.Image:
+    return Image.fromarray(np.random.default_rng(5).integers(0, 256, (20, 16, 3), dtype=np.uint8))
+
+
+@pytest.mark.parametrize("k", [2, 3, 8, 32])
+def test_enlarged_sprites_go_back_to_their_pixels(sprite, k):
+    big = sprite.resize((16 * k, 20 * k), Image.Resampling.NEAREST)
+    small = pixelart.native_image(png(big), 512)
+    assert small.size == (16, 20) and (np.array(small.convert("RGB")) == np.array(sprite)).all()
+
+
+def test_jpeg_sprites_are_found_too(sprite):
+    big = sprite.resize((16 * 40, 20 * 40), Image.Resampling.NEAREST)
+    assert pixelart.native_image(png(big, "JPEG", quality=85), 512).size == (16, 20)
+
+
+def test_a_smooth_photo_is_not_a_sprite():
+    y, x = np.mgrid[0:480, 0:640]
+    photo = np.stack([x * 255 // 640, y * 255 // 480, (x + y) * 255 // 1120], axis=2).astype(np.uint8)
+    assert pixelart.native_image(png(Image.fromarray(photo)), 512).size == (512, 384)
+
+
+def test_phone_photos_stand_upright():
+    y, x = np.mgrid[0:300, 0:400]
+    picture = Image.fromarray(np.stack([x * 255 // 400, y * 255 // 300, x // 4], axis=2).astype(np.uint8))
+    exif = Image.Exif()
+    exif[0x0112] = 6  # turned by 90 degrees
+    data = png(picture, "JPEG", exif=exif)
+    assert pixelart.native_image(data, 512).size == (300, 400)
+    w, h = Image.open(io.BytesIO(images.png_from_bytes(data))).size
+    assert w / h == pytest.approx(0.75, abs=0.01)
+
+
+def test_pixels_become_blocks_the_right_way_up():
+    picture = Image.new("RGB", (8, 8), "white")
+    picture.putpixel((0, 0), (0, 0, 0))
+    grid, palette = pixelart.image_to_grid(picture, 8)
+    assert grid.shape == (8, 1, 8)
+    dark = palette[grid[0, 0, 7]]
+    assert dark != palette[grid[1, 0, 7]] and sum(pixelart.blocklib.block_color(dark)) < 120
+
+
+# ---- Statues ----
+
+
+def glb(path, *meshes) -> str:
+    trimesh.Scene(list(meshes)).export(str(path))
+    return str(path)
+
+
+def coloured(mesh, colour):
+    mesh.visual = trimesh.visual.ColorVisuals(mesh, face_colors=np.tile([*colour, 255], (len(mesh.faces), 1)))
+    return mesh
+
+
+def test_a_statue_has_the_asked_height_and_colours_and_is_repeatable(tmp_path):
+    body = coloured(trimesh.creation.box(extents=(2, 6, 2)), (170, 40, 35))
+    path = glb(tmp_path / "a.glb", body)
+    grid, palette = statue_grid.glb_to_grid(path, (100, 100, 60))[:2]
+    again = statue_grid.glb_to_grid(path, (100, 100, 60))[0]
+    assert grid.shape[2] == 60 and (grid == again).all()
+    names = np.array(palette)[grid[build.exposed(grid > 0)]]
+    values, counts = np.unique(names, return_counts=True)
+    r, g, b = statue_grid.blocklib.block_color(values[counts.argmax()])
+    assert r > 1.8 * max(g, b)
+    assert len(build.boxes(grid, 4096)) < 60, "the hidden inside is one kind of block"
+
+
+def test_a_figure_in_pieces_stays_whole_but_specks_go(tmp_path):
+    parts = [trimesh.creation.box(extents=(2, 2, 2), transform=trimesh.transformations.translation_matrix((0, y, 0)))
+             for y in (0, 2.01, 4.02)]
+    speck = trimesh.creation.icosphere(radius=0.05)
+    speck.apply_translation((30, 0, 0))
+    grid = statue_grid.glb_to_grid(glb(tmp_path / "b.glb", *parts, speck), (200, 200, 60))[0]
+    assert grid.shape[2] == 60 and grid.shape[0] < 25
+    assert (grid > 0).any(axis=(0, 1)).all()
+
+
+# ---- Holograms, pictures of builds, schematics ----
+
+
+@pytest.mark.parametrize("seed", range(6))
+def test_holograms_show_every_visible_block(seed):
+    rng = np.random.default_rng(seed)
+    grid = np.where(rng.random((9, 8, 10)) < 0.6, rng.integers(1, 4, (9, 8, 10)), 0).astype(np.uint8)
+    k, boxes = ghost.ghost_boxes(grid, 10**6)
+    shown = np.zeros_like(grid)
+    for x1, y1, z1, x2, y2, z2, v in boxes:
+        assert not shown[x1 : x2 + 1, y1 : y2 + 1, z1 : z2 + 1].any()
+        shown[x1 : x2 + 1, y1 : y2 + 1, z1 : z2 + 1] = v
+    seen = build.exposed(grid > 0)
+    assert k == 1 and ((shown > 0) == (grid > 0)).all() and (shown[seen] == grid[seen]).all()
+
+
+def test_big_holograms_stay_under_the_limit():
+    grid = np.random.default_rng(1).integers(0, 3, (40, 40, 40)).astype(np.uint8)
+    k, boxes = ghost.ghost_boxes(grid, 300)
+    assert k > 1 and 0 < len(boxes) <= 300
+    assert max(b[3] for b in boxes) <= 39
+
+
+def test_pictures_are_drawn():
+    grid = np.zeros((6, 6, 6), dtype=np.uint8)
+    grid[1:5, 1:5, :4] = 1
+    picture = Image.open(io.BytesIO(preview.blocks_png(grid, ["minecraft:air", "minecraft:gold_block"])))
+    colours = np.array(picture.convert("RGB")).reshape(-1, 3)
+    assert ((colours[:, 0] > 150) & (colours[:, 2] < 110)).sum() > 100, "gold is to be seen"
+
+
+def test_schematics_hold_the_blocks(tmp_path):
+    grid = np.zeros((3, 4, 5), dtype=np.uint8)
+    grid[1, 2, 3] = 1
+    count = schem.write_schem(tmp_path / "x.schem", grid, ["minecraft:air", "minecraft:stone"],
+                              [(0, 0, 0, 1, 0, 0, "minecraft:oak_stairs[facing=north,half=top]")])
+    data = gzip.decompress((tmp_path / "x.schem").read_bytes())
+    assert count == 3
+    assert b"minecraft:oak_stairs[facing=north,half=top]" in data and b"minecraft:stone" in data
+
+
+@pytest.mark.parametrize("value", [0, 1, 127, 128, 300, 16383, 16384, 65535])
+def test_varints(value):
+    data, number = schem._varints(np.array([value, 5])), 0
+    for i, byte in enumerate(data):
+        number |= (byte & 127) << (7 * i)
+        if byte < 128:
+            break
+    assert number == value and data[i + 1 :] == b"\x05"

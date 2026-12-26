@@ -80,6 +80,7 @@ class Call(NamedTuple):
         if not self.lock.acquire(blocking=False):
             self.send(BUSY)
             return
+        STOP.clear()  # here, before the next chat line is read: a quick !designstop must not get lost
 
         def worker() -> None:
             try:

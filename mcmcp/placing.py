@@ -80,8 +80,7 @@ class Filler:
     def fill(self, box: tuple, block: str, replace_refused: bool) -> int:
         """Fill a box (design coordinates) and return its number of blocks. A block the server refuses is
         tried under its other name, and then as the nearest plain block if replace_refused is set."""
-        choices = [block, self.swaps[block]] if block in self.swaps else [block]
-        choices = choices[-1:]
+        choices = [self.swaps.get(block, block)]
         if block not in self.swaps:
             base = blocklib.base_id(block)
             if base in blocklib.OTHER_NAMES:

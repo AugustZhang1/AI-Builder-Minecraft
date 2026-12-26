@@ -4,6 +4,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
+import itertools
 import json
 import logging
 from pathlib import Path
@@ -57,9 +58,16 @@ class Built(NamedTuple):
 
 def new_folder(*labels: str) -> Path:
     """A new folder in config.WORK_DIR named after the time and the labels."""
-    folder = config.WORK_DIR / "-".join([datetime.now().strftime("%Y%m%d-%H%M%S"), *labels])
-    folder.mkdir(parents=True, exist_ok=True)
-    return folder
+    config.WORK_DIR.mkdir(parents=True, exist_ok=True)
+    name = "-".join([datetime.now().strftime("%Y%m%d-%H%M%S"), *labels])
+    for n in itertools.count(1):  # numbered if another run made one in the same second
+        folder = config.WORK_DIR / (name if n == 1 else f"{name}-{n}")
+        try:
+            folder.mkdir()
+            return folder
+        except FileExistsError:
+            continue
+    raise AssertionError("unreachable")
 
 
 def voxelize_design(reply: Reply, meshes: Meshes, limits: tuple[int, int, int], build_dir: Path) -> Built:

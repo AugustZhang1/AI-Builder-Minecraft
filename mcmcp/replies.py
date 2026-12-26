@@ -14,6 +14,7 @@ from .errors import BadReply
 logger = logging.getLogger("mcmcp")
 
 MAX_PARTS = 40  # the prompt asks for at most 16; each one is a render of its own
+MAX_DETAIL_BOX = 256  # blocks in one detail box, as the prompt says: enough for a carpet, not for a whole wall
 PART_RE = re.compile(r"^[a-z0-9_]{1,32}$")
 BLOCK_ID_RE = re.compile(r"^minecraft:[a-z0-9_]+$")
 DETAIL_RE = re.compile(r"^minecraft:[a-z0-9_]+(\[[a-z0-9_]+=[a-z0-9_]+(,[a-z0-9_]+=[a-z0-9_]+)*\])?$")
@@ -159,7 +160,7 @@ def parse_mix(raw: Any) -> dict[str, dict[str, float]]:
     return result
 
 
-def parse_details(raw: Any, max_volume: int | None = 64) -> list[DetailBox]:
+def parse_details(raw: Any, max_volume: int | None = MAX_DETAIL_BOX) -> list[DetailBox]:
     """Parse and validate detail blocks/boxes. Invalid entries are dropped and logged.
     max_volume is the biggest box allowed (None = no limit)."""
     if not isinstance(raw, list):

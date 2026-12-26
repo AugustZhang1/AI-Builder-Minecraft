@@ -79,7 +79,6 @@ def read_selection(dim: str, box: region.Box) -> region.Snapshot:
 
 def run_edit(rcon: Rcon, player: str, changes: str) -> None:
     """Has the AI change the build in the player's selection and shows the changes as a hologram."""
-    STOP.clear()
     send = lambda msg: send_message(rcon, player, msg)
     key = player_key(player)
     try:
@@ -172,7 +171,6 @@ def place_changes(
 
 def run_edit_place(rcon: Rcon, player: str) -> None:
     """!place on an !edit hologram: saves the undo, then places the changed blocks."""
-    STOP.clear()
     try:
         key = player_key(player)
         edit = PENDING_EDITS.get(key)
@@ -193,7 +191,6 @@ def run_edit_place(rcon: Rcon, player: str) -> None:
 
 def run_edit_undo(rcon: Rcon, player: str) -> None:
     """!editundo: puts the original blocks back on the cells the last placed !edit changed."""
-    STOP.clear()
     try:
         try:
             undo = edit_undo.load(player)
