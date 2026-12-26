@@ -5,6 +5,7 @@ from itertools import permutations
 import numpy as np
 from PIL import Image
 import pytest
+from scipy import ndimage
 import trimesh
 
 from mcmcp import build, ghost, images, pixelart, preview, schem, statue_grid
@@ -83,6 +84,30 @@ def test_a_statue_has_the_asked_height_and_colours_and_is_repeatable(tmp_path):
     r, g, b = statue_grid.blocklib.block_color(values[counts.argmax()])
     assert r > 1.8 * max(g, b)
     assert len(build.boxes(grid, 4096)) < 60, "the hidden inside is one kind of block"
+
+
+def test_surface_samples_leave_no_gaps():
+    rng = np.random.default_rng(0)
+    tris = rng.uniform(0, 5, (120, 3, 3))
+    tris[60:, 2] = tris[60:, 0] + rng.uniform(0, 1, (60, 1)) * (tris[60:, 1] - tris[60:, 0]) + rng.normal(0, 0.05, (60, 3))
+    tris[110:] *= 0.01
+    tri, bary, area = statue_grid.surface_samples(tris, 0.3)
+    assert bary.min() >= 0 and np.allclose(bary.sum(axis=1), 1)
+    exact = np.linalg.norm(np.cross(tris[:, 1] - tris[:, 0], tris[:, 2] - tris[:, 0]), axis=1) / 2
+    assert np.allclose(np.bincount(tri, area, len(tris)), exact)
+    points = np.einsum("ij,ijk->ik", bary, tris[tri])
+    anywhere = rng.dirichlet([0.5, 0.5, 0.5], 500)  # corners included
+    for i, corners in enumerate(tris):
+        apart = np.linalg.norm((anywhere @ corners)[:, None] - points[tri == i], axis=2)
+        assert apart.min(axis=1).max() < 0.3, i
+
+
+def test_statues_are_solid_at_every_height(tmp_path):
+    file = glb(tmp_path / "egg.glb", trimesh.creation.uv_sphere(1, count=(16, 24)).apply_scale((1, 2, 1)))
+    for height in range(20, 111, 5):
+        grid, _ = statue_grid.glb_to_grid(file, (200, 200, 200), height)
+        assert grid[tuple(s // 2 for s in grid.shape)] and (grid == ndimage.binary_fill_holes(grid)).all(), height
+        assert 0.47 < grid.astype(bool).mean() < 0.72, height  # an ellipsoid takes up 52% of its box
 
 
 def test_a_figure_in_pieces_stays_whole_but_specks_go(tmp_path):

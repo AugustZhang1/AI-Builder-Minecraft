@@ -23,25 +23,34 @@ MIN_AREA = 0.05        # a block holds at least this much surface (square blocks
 
 
 def surface_samples(tris: np.ndarray, spacing: float) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Points spread evenly over triangles (n, 3, 3), at most `spacing` apart and at least one each.
-    Returns (triangle index, barycentric coordinates (k, 3), the area each point stands for)."""
+    """Points spread evenly over triangles (n, 3, 3), at most about `spacing` apart, sharp tips included, and
+    at least one each. Returns (triangle index, barycentric coordinates (k, 3), the area each point stands for).
+    The triangle a, b, c lies on its longest edge a-b (x along it, y = 0 there and 1 at c) and is cut into
+    strips along that edge. Each strip is cut into columns, with a point halfway up each column."""
     edges = np.linalg.norm(np.roll(tris, -1, axis=1) - tris, axis=2)
-    order = (edges.argmax(axis=1)[:, None] + np.arange(3)) % 3  # the longest edge goes first
+    order = (edges.argmax(axis=1)[:, None] + np.arange(3)) % 3
     a, b, c = np.moveaxis(np.take_along_axis(tris, order[:, :, None], axis=1), 1, 0)
-    length = edges.max(axis=1)
-    height = np.linalg.norm(np.cross(b - a, c - a), axis=1) / np.maximum(length, 1e-12)
+    length = np.maximum(edges.max(axis=1), 1e-12)
+    height = np.linalg.norm(np.cross(b - a, c - a), axis=1) / length
+    foot = np.clip(np.einsum("ij,ij->i", b - a, c - a) / length, 0, length)  # the x of c
 
-    rows = np.maximum(1, np.ceil(height / spacing)).astype(np.int64)  # strips along the longest edge
+    rows = np.maximum(1, np.ceil(height / spacing)).astype(np.int64)
     tri = np.repeat(np.arange(len(tris)), rows)
-    v = (np.arange(len(tri)) - np.repeat(np.cumsum(rows) - rows, rows) + 0.5) / rows[tri]
-    width = (1 - v) * length[tri]
+    low = (np.arange(len(tri)) - np.repeat(np.cumsum(rows) - rows, rows)) / rows[tri]
+    width = (1 - low) * length[tri]  # of the strip at its lower side
     steps = np.maximum(1, np.ceil(width / spacing)).astype(np.int64)
     row = np.repeat(np.arange(len(tri)), steps)
-    u = (np.arange(len(row)) - np.repeat(np.cumsum(steps) - steps, steps) + 0.5) / steps[row] * (1 - v[row])
-    v, area = v[row], (height[tri] / rows[tri] * width / steps)[row]
-    tri = tri[row]
+    tri, low, width = tri[row], low[row], (width / steps)[row]
+    x = foot[tri] * low + (np.arange(len(row)) - np.repeat(np.cumsum(steps) - steps, steps) + 0.5) * width
+    # A column ends at the next strip or where the triangle does.
+    side = np.minimum(x / np.maximum(foot[tri], 1e-12), (length[tri] - x) / np.maximum(length[tri] - foot[tri], 1e-12))
+    high = np.clip(side, low, low + 1 / rows[tri])
+    y = (low + high) / 2
+    u = (x - foot[tri] * y) / length[tri]
     bary = np.empty((len(tri), 3))
-    np.put_along_axis(bary, order[tri], np.stack([1 - u - v, u, v], axis=1), axis=1)
+    np.put_along_axis(bary, order[tri], np.stack([1 - u - y, u, y], axis=1), axis=1)
+    area = (high - low) * width
+    area *= (length * height / 2 / np.maximum(np.bincount(tri, area, len(tris)), 1e-12))[tri]  # exact in total
     return tri, bary, area
 
 
