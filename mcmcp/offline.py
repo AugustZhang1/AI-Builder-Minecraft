@@ -67,8 +67,9 @@ def run_offline_build(
 
     design = built.design
     if interior_request is not None or interior_reply:
-        design = offline_interior(request, interior_request or "", design, build_dir, interior_reply)
-        if player:
+        furnished = offline_interior(request, interior_request or "", design, build_dir, interior_reply)
+        design = furnished or design
+        if player and furnished:
             rcon = Rcon(*config.rcon_settings())
             origin, facing, dim = player_spot(rcon, player)
             place_design(rcon, player, design, origin, facing, dim, time.time())
@@ -93,8 +94,9 @@ def run_offline_build(
 
 def offline_interior(
     request: pipeline.Request, wish: str, design: Design, build_dir: Path, reply_file: str | None
-) -> Design:
-    """Furnishes a design, with the AI or from a saved reply. Files go to build_dir/interior."""
+) -> Design | None:
+    """Furnishes a design, with the AI or from a saved reply. Files go to build_dir/interior.
+    None if nothing was furnished."""
     out_dir = build_dir / "interior"
     out_dir.mkdir(exist_ok=True)
 
@@ -110,7 +112,7 @@ def offline_interior(
     furnished = design_runs.furnish(design, out_dir, ask, get_review() and not reply_file)
     if isinstance(furnished, str):
         print(furnished)
-        return design
+        return None
     print(f"Interior files: {out_dir}")
     return furnished
 

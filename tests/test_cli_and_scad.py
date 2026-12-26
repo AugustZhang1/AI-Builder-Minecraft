@@ -144,7 +144,8 @@ def test_a_render_that_takes_too_long_stops_its_container(docker, tmp_path, monk
 def test_render_errors_tell_the_ai_what_is_wrong(docker, tmp_path):
     with pytest.raises(BuildError, match="part 'bad'.*\n.*line 3"):
         scad.render_parts("cube(1", ["bad"], tmp_path)
-    for code in ('import("x.stl");', "include <a.scad>", 'surface(file = "x");'):
+    for code in ('import("x.stl");', "include <a.scad>", 'surface(file = "x");', 'import/* */("x.stl");',
+                 'import // x\n("x.stl");', "use <a.scad>", 'x = "/*"; import("x.stl"); // */'):
         with pytest.raises(BuildError, match="forbidden"):
             scad.render_parts(code, ["a"], tmp_path)
 

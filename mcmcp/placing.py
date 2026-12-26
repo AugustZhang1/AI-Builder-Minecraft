@@ -13,7 +13,7 @@ from .build import DetailBox
 from .chat import send_message
 from .errors import PlacementError
 from .rcon import Rcon
-from .state import PENDING_EDITS, PREVIEWS, STOP, Design, Preview, player_key
+from .state import PREVIEWS, STOP, Design, PendingEdit, Preview, player_key
 from .world import check_design_room, forceloaded, world_limits
 
 logger = logging.getLogger("mcmcp")
@@ -91,7 +91,7 @@ class Filler:
         for choice in choices:
             if choice is None:
                 return 0
-            state = blocklib.with_persistent_leaves(blocklib.rotate_state(choice, self.facing))
+            state = blocklib.rotate_state(choice, self.facing)
             reply = self.rcon.command(f"execute in {self.dim} run fill {corners} {state}")
             if "not loaded" in reply.lower():
                 raise PlacementError(
@@ -122,7 +122,7 @@ def place_grid(
     total = int(np.count_nonzero(grid))
     if total == 0:
         return
-    names = [blocklib.stand_in(block) if blocklib.is_banned(block) else block for block in palette]
+    names = [blocklib.with_persistent_leaves(blocklib.stand_in(b) if blocklib.is_banned(b) else b) for b in palette]
     milestones = [25, 50, 75]
     done = 0
 
@@ -251,7 +251,6 @@ def clear_preview(rcon: Rcon, player: str) -> None:
     so if some are left the preview's chunks are force-loaded until they are gone (or
     config.GHOST_CLEAR_SECONDS pass)."""
     key = player_key(player)
-    PENDING_EDITS.pop(key, None)  # an !edit lives only as long as its hologram
     p = PREVIEWS.get(key)
     if p is None:
         return
@@ -275,16 +274,20 @@ def show_hologram(
     facing: str,
     dim: str,
     inflate: float = 0.0,
+    edit: PendingEdit | None = None,
 ) -> tuple[int, bool]:
-    """Summons the hologram of a block grid and keeps it in PREVIEWS (inflate: see ghost.summon_commands).
+    """Summons the hologram of a block grid and keeps it in PREVIEWS (inflate: see ghost.summon_commands;
+    edit: the !edit it shows).
     Returns (the size of its cubes in blocks, whether part of it could not be shown)."""
     k, boxes = ghost.ghost_boxes(grid, config.GHOST_MAX_ENTITIES)
     pacer = Pacer()
     shown = 0
-    for cmd in ghost.summon_commands(boxes, palette, grid.shape[0], origin, facing, dim, player, inflate):
-        shown += "Summoned" in rcon.command(cmd)
-        pacer.wait(1)
-    PREVIEWS[player_key(player)] = Preview(origin, facing, dim, grid.shape, shown)
+    try:
+        for cmd in ghost.summon_commands(boxes, palette, grid.shape[0], origin, facing, dim, player, inflate):
+            shown += "Summoned" in rcon.command(cmd)
+            pacer.wait(1)
+    finally:  # also after an error, so that what is there can be removed again
+        PREVIEWS[player_key(player)] = Preview(origin, facing, dim, grid.shape, shown, edit)
     return k, shown < len(boxes)
 
 
@@ -318,7 +321,8 @@ def show_preview(
 
 def design_preview(key: str) -> Preview | None:
     """The player's design preview. An !edit hologram is not one: its spot is the edited box."""
-    return None if key in PENDING_EDITS else PREVIEWS.get(key)
+    p = PREVIEWS.get(key)
+    return None if p is None or p.edit is not None else p
 
 
 def misfit(grid: np.ndarray, origin: tuple[int, int, int], dim: str) -> str | None:

@@ -23,6 +23,7 @@ class Preview(NamedTuple):
     dim: str
     shape: tuple[int, int, int]  # the design grid's shape
     count: int                   # entities summoned
+    edit: PendingEdit | None = None  # the !edit it shows, which lives only as long as its hologram
 
 
 class Source(NamedTuple):
@@ -50,7 +51,6 @@ LAST_DESIGNS: dict[str, Design] = {}
 LAST_SOURCES: dict[str, Source] = {}
 PREVIEWS: dict[str, Preview] = {}
 EDIT_CORNERS: dict[str, dict[int, tuple[tuple[int, int, int], str]]] = {}  # {1 or 2: (block, dimension)}
-PENDING_EDITS: dict[str, PendingEdit] = {}
 
 
 def player_key(player: str) -> str:

@@ -142,7 +142,8 @@ def run_fix(rcon: Rcon, player: str, changes: str) -> None:
         send(f"Changing the design with {request.provider_name}...")
         raw = (src.dir / "response.txt").read_text(encoding="utf-8")
         picture = (src.dir / "preview.png").read_bytes()
-        reply = pipeline.ask_with_progress(send, request.provider_name, lambda on_text: llm.review(
+        repair_request = request._replace(description=f"{src.description}\nChanges the player asked for: {changes}")
+        reply = pipeline.corrected(repair_request, send, lambda on_text: llm.review(
             src.description, src.limits, raw, picture, image_png=src.image_png,
             provider=request.provider, on_text=on_text, stop=STOP, feedback=changes,
         ))
@@ -155,7 +156,7 @@ def run_fix(rcon: Rcon, player: str, changes: str) -> None:
             f"Player: {player}\nProvider: {request.provider}\nFix of: {src.dir}\nChanges: {changes}\n", encoding="utf-8"
         )
         send("Rendering...")
-        built = pipeline.build_design(reply, src.limits, out_dir, pipeline.repairer(request, send))
+        built = pipeline.build_design(reply, src.limits, out_dir, pipeline.repairer(repair_request, send))
         if built.skipped:
             send("Scaled the design down to fit; skipped the detail blocks.")
         LAST_SOURCES[key] = src._replace(dir=out_dir)

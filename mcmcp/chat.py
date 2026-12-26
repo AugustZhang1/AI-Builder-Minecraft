@@ -127,7 +127,7 @@ def send_message(
     if not rcon or not player:
         logger.info("[tellraw -> %s] %s", player or "<no-player>", text)
         return
-    text = text.encode("utf-8")[:MAX_MESSAGE_BYTES].decode("utf-8", errors="ignore")
+    text = text.encode("utf-8", errors="replace")[:MAX_MESSAGE_BYTES].decode("utf-8", errors="ignore")
     try:
         rcon.command(f"tellraw {player} " + json.dumps({"text": text, "color": "gold"}, ensure_ascii=False))
     except Exception as e:

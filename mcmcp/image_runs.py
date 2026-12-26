@@ -236,8 +236,10 @@ def run_statue(
     model: str | None = None,
     height: int | None = None,
     reference_url: str | None = None,
+    local_files: bool = False,
 ) -> None:
-    """Makes a statue and shows it as a preview in front of the player."""
+    """Makes a statue and shows it as a preview in front of the player.
+    local_files: source and reference_url may be paths; never for chat commands."""
     send = lambda msg: send_message(rcon, player, msg, prefix="[statue]")
     key = player_key(player)
     try:
@@ -256,6 +258,7 @@ def run_statue(
         grid, palette = make_statue(
             source, limits, pipeline.new_folder(player, "statue"), send,
             model=model, height=height, reference=reference_url, check=get_statue_check(),
+            local_files=local_files,
         )
         LAST_DESIGNS[key] = (grid, palette, [])
         LAST_SOURCES.pop(key, None)  # !designfix can't change a statue

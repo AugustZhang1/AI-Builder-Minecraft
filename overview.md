@@ -62,8 +62,9 @@ merge the grid into /fill boxes  -->  RCON, rate-limited, with progress in chat
   optional `details` lists non-full blocks with states (stairs, slabs, doors, lanterns),
   placed last. Invalid entries are dropped instead of failing the design, and small slips
   (comments or trailing commas in the JSON, a missing `minecraft:`) are repaired.
-- An answer that can't be read, or code that OpenSCAD can't render, goes back to the AI
-  once with the error, for a corrected version.
+- For `!design` and `!designfix`, an answer that can't be read, or code that OpenSCAD can't
+  render, goes back to the AI once with the error, for a corrected version. If only the
+  review or one of two designs fails, the design that worked is used.
 - Each part is rendered on its own: `openscad -D 'part="roof"' -o roof.stl design.scad`.
 - OpenSCAD is Z-up and Minecraft is Y-up; the design's front is at y = 0, facing the
   player, and 1 unit is 1 block.

@@ -98,7 +98,8 @@ def main() -> None:
         offline.run_offline_pixelart(args.pixelart, width=args.width)
     elif args.statue and args.player:
         run_statue(
-            connect(), args.player, args.statue, model=args.model, height=args.height, reference_url=args.reference
+            connect(), args.player, args.statue, model=args.model, height=args.height,
+            reference_url=args.reference, local_files=True,
         )
     elif args.statue:
         offline.run_offline_statue(

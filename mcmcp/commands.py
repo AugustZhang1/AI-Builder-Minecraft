@@ -12,6 +12,7 @@ from typing import Any, NamedTuple
 from . import config, saves, schem, statue
 from .chat import (
     HELP_LINES,
+    error_line,
     parse_command,
     parse_pixelart_command,
     parse_statue_command,
@@ -32,7 +33,7 @@ from .settings import (
     get_statue_check,
     save_setting,
 )
-from .state import LAST_DESIGNS, LAST_SOURCES, PENDING_EDITS, PREVIEWS, STOP, player_key
+from .state import LAST_DESIGNS, LAST_SOURCES, PREVIEWS, STOP, player_key
 
 logger = logging.getLogger("mcmcp")
 
@@ -85,6 +86,9 @@ class Call(NamedTuple):
         def worker() -> None:
             try:
                 run(self.rcon, self.player, *args, **kwargs)
+            except Exception as e:  # what a run doesn't handle itself, e.g. a lost connection
+                logger.exception("%s failed for player %s: %s", self.word, self.player, e)
+                self.send(f"{self.word} failed: {error_line(e)}")
             finally:
                 self.lock.release()
 
@@ -127,7 +131,8 @@ def _move(call: Call) -> None:
 
 
 def _place(call: Call) -> None:
-    if call.key in PENDING_EDITS:
+    shown = PREVIEWS.get(call.key)
+    if shown is not None and shown.edit is not None:
         call.start(run_edit_place)
     elif call.key not in LAST_DESIGNS:
         call.send("No saved design. Use !design first.")

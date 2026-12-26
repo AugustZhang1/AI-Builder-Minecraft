@@ -183,11 +183,16 @@ def ask_with_progress(send: Callable[[str], Any], name: str, ask: Callable[[Call
 def design(request: Request, send: Callable[[str], Any]) -> Reply:
     """Asks the AI for a design, narrating its progress. If the answer can't be used, asks once for a
     corrected one."""
+    return corrected(request, send, lambda on_text: llm.design(
+        request.description, request.limits, image_png=request.image_png,
+        on_text=on_text, provider=request.provider, stop=STOP,
+    ))
+
+
+def corrected(request: Request, send: Callable[[str], Any], ask: Callable[[Callable[[str], None]], Any]) -> Any:
+    """ask_with_progress for a design; an answer that can't be used goes back once with the error."""
     try:
-        return ask_with_progress(send, request.provider_name, lambda on_text: llm.design(
-            request.description, request.limits, image_png=request.image_png,
-            on_text=on_text, provider=request.provider, stop=STOP,
-        ))
+        return ask_with_progress(send, request.provider_name, ask)
     except BadReply as e:
         if STOP.is_set():
             raise

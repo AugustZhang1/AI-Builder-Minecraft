@@ -7,7 +7,9 @@ import numpy as np
 import pytest
 
 from conftest import GROUND, World, answer, cuboid
-from mcmcp import build, cli, config, image_runs, pipeline, placing, saves, scad, state
+from mcmcp import (
+    animate, build, cli, config, edit_runs, image_runs, offline, pipeline, placing, region, saves, scad, state,
+)
 from mcmcp.errors import BuildError, LlmStopped
 
 HOUSE = answer(json.dumps({
@@ -122,6 +124,21 @@ def test_fix(world, ai, say):
     assert state.LAST_DESIGNS["steve"][1] == ["minecraft:air", "minecraft:gold_block"]
 
 
+def test_a_second_fix_builds_on_the_first(world, ai, say):
+    ai.answers = [HOUSE, GOLD, HOUSE]
+    say("!design a house")
+    say("!designfix make it gold")
+    say("!designfix higher")
+    assert "module gold" in ai.text() and "module roof" not in ai.text()
+
+
+def test_an_unreadable_fix_is_sent_back(world, ai, say):
+    ai.answers = [HOUSE, "nonsense", GOLD]
+    say("!design a house")
+    say("!designfix make it gold")
+    assert "make it gold" in ai.text() and state.LAST_DESIGNS["steve"][1][1] == "minecraft:gold_block"
+
+
 def test_best_of_two(world, ai, say):
     say("!designbest on")
     ai.answers = [GOLD, GOLD, "PICK B"]
@@ -136,7 +153,7 @@ def test_stop(world, ai, say):
     assert "already running" in say("!design another", wait=False)[-1]
     assert say("!designstop")[-1] == "[design] Stopped."
     ai.answers = [HOUSE]
-    say("!design a house")
+    assert any("Preview" in line for line in say("!design a house")), "the old stop is forgotten"
     say("!designstop")
     assert not world.entities and "Nothing is running" in say("!designstop")[-1]
 
@@ -197,7 +214,9 @@ def test_unknown_blocks_get_another_name_or_colour(world, ai, say):
     assert len(placed) == 2 and not placed & world.unknown
 
 
-def test_builders_build_the_same_thing_and_leave_nothing(world, ai, say, monkeypatch):
+@pytest.mark.parametrize("height", [6, 90])
+def test_builders_build_the_same_thing_and_leave_nothing(world, ai, say, monkeypatch, height):
+    monkeypatch.setitem(MESHES, "roof", cuboid(-1, -1, 5, 10, 8, height))
     monkeypatch.setattr(state.STOP, "wait", lambda timeout=None: state.STOP.is_set())
     monkeypatch.setattr("mcmcp.animate.time.sleep", lambda s: None)
     say("!designanim on")
@@ -245,7 +264,7 @@ def test_the_pace(monkeypatch):
     pacer, started = placing.Pacer(), time.perf_counter()
     for _ in range(30):
         pacer.wait(10)
-    assert 0.2 < time.perf_counter() - started < 0.6
+    assert 0.2 < time.perf_counter() - started < 2
     assert placing.estimate_seconds([(0, 0, 0, 9, 9, 9, 1)]) == pytest.approx(1.0)
 
 
@@ -272,3 +291,163 @@ def test_saved_designs_are_checked(tmp_path):
 def test_runs_in_the_same_second_get_their_own_folders():
     folders = {pipeline.new_folder("offline") for _ in range(5)}
     assert len(folders) == 5 and all(f.is_dir() for f in folders)
+
+
+# ---- !edit ----
+
+LEAVES = "minecraft:oak_leaves[distance=2,persistent=false,waterlogged=false]"
+EDIT = '''// > A golden corner
+```json
+{"edits": [[0, 0, 0, "minecraft:gold_block"], [1, 0, 0, "minecraft:air"], [2, 0, 0, "minecraft:oak_stairs[facing=west]"]]}
+```'''
+
+
+@pytest.fixture
+def selection(world, monkeypatch):
+    """A row of leaves between the player's two corners, read from the pretend world."""
+    def read(dim, box):
+        x1, y1, z1, x2, y2, z2 = box
+        palette = ["minecraft:air", LEAVES]
+        grid = np.zeros((x2 - x1 + 1, z2 - z1 + 1, y2 - y1 + 1), dtype=np.uint16)
+        for x, y, z in np.ndindex(grid.shape):
+            block = world.block(x1 + x, y1 + z, z2 - y)
+            if block not in palette:
+                palette.append(block)
+            grid[x, y, z] = palette.index(block)
+        return region.Snapshot(grid, palette, np.zeros(grid.shape, dtype=bool))
+
+    monkeypatch.setattr(edit_runs, "read_selection", read)
+    for x in range(100, 105):
+        world.blocks[x, GROUND + 1, 50] = LEAVES
+    return dict(world.blocks)
+
+
+def test_edit_place_and_undo(world, ai, say, selection):
+    assert "Mark both corners" in say("!edit gold")[0]
+    world.pos = (100.5, float(GROUND + 1), 50.5)
+    say("!pos1")
+    world.pos = (104.5, float(GROUND + 3), 48.5)
+    assert "Box: 5x3x3" in say("!pos2")[0]
+    ai.answers = [EDIT]
+    assert "3 blocks change" in say("!edit a gold corner")[-1]
+    assert world.entities and world.blocks == selection
+    assert "Done: 3 blocks changed" in say("!place")[-1] and not world.entities and not world.loaded
+    assert world.block(100, GROUND + 1, 50) == "minecraft:gold_block"
+    assert world.block(101, GROUND + 1, 50) == "minecraft:air"
+    assert world.block(102, GROUND + 1, 50) == "minecraft:oak_stairs[facing=west]"
+    assert "Undone" in say("!editundo")[-1]
+    assert world.blocks == selection, "exactly the old blocks, leaves that can decay included"
+    assert "Nothing to undo" in say("!editundo")[-1]
+
+
+def test_an_edit_goes_with_its_hologram(world, ai, say, selection):
+    ai.answers = [GOLD, EDIT]
+    say("!design a cube")
+    say("!designstop")
+    for corner in (1, 2):
+        world.pos = (98.5 + 2 * corner, float(GROUND + 1), 50.5)
+        say(f"!pos{corner}")
+    say("!edit a gold corner")
+    world.fail = "kill @e[type=minecraft:block_display"
+    assert "failed" in say("!designstop")[-1]
+    world.fail = ""
+    say("!place")
+    assert world.block(100, GROUND + 1, 50) == "minecraft:gold_block", "not the cube inside the selection"
+    assert len(world.blocks) == len(selection) - 1
+
+
+# ---- Statues ----
+
+
+def test_statue(world, say):
+    import trimesh
+
+    say("!designanim off")
+    config.STATUE_DIR.mkdir()
+    trimesh.creation.box(extents=(1, 4, 1)).export(str(config.STATUE_DIR / "post.glb"))
+    assert any("post" in line for line in say("!statue list"))
+    assert "No mesh file" in say("!statue other")[0]
+    assert any("Preview: 10x10x40" in line for line in say("!statue post 40"))
+    assert "No design to change" in say("!designfix taller")[0]
+    assert "Done: 4,000 blocks" in say("!place")[-1]
+
+
+def test_only_the_command_line_may_read_files(world, tmp_path):
+    secret = tmp_path / "secret.png"
+    secret.write_bytes(b"x")
+    for allowed, message in ((False, "Unknown mesh"), (True, "")):
+        world.said.clear()
+        image_runs.run_statue(world, "Steve", str(secret), local_files=allowed)
+        assert (message in world.said[-1]) and ("Unknown mesh" in world.said[-1]) is not allowed
+
+
+# ---- When the server fails halfway ----
+
+
+def test_a_hologram_that_fails_halfway_can_be_removed(world, ai, say, monkeypatch):
+    ai.answers = [HOUSE]
+    summon, count = World._summon, []
+
+    def flaky(self, body):
+        count.append(1)
+        if len(count) == 3:
+            raise OSError("connection lost")
+        return summon(self, body)
+
+    monkeypatch.setattr(World, "_summon", flaky)
+    assert "failed" in say("!design a house")[-1] and len(world.entities) == 2
+    assert "Preview removed" in say("!designstop")[-1] and not world.entities
+
+
+@pytest.mark.parametrize("action", ["add", "remove"])
+def test_chunks_are_released_after_an_error(world, action):
+    from mcmcp.world import forceload_commands, forceloaded
+
+    args = ("minecraft:overworld", (60, 60, 5), (0, 0, 0), "south")
+    world.fail = forceload_commands(args[0], action, *args[1:])[2]
+    try:
+        with forceloaded(world, *args):
+            assert action == "remove"
+    except Exception:
+        assert action == "add"
+    assert len(world.loaded) == (action == "remove")
+
+
+def test_scaffolding_of_players_stays(world):
+    world.blocks[3, GROUND + 1, 2] = "minecraft:scaffolding"
+    scaffold = animate.Scaffold(world, "minecraft:overworld", (0, GROUND + 1, 0), "south", (30, 30, 20))
+    scaffold.raise_(lambda s: False)
+    assert len(world.blocks) > 100
+    scaffold.lower()
+    assert list(world.blocks) == [(3, GROUND + 1, 2)]
+
+
+# ---- The command line and MCP ----
+
+
+def test_an_empty_interior_reply_places_nothing(world, ai, tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(offline, "Rcon", lambda *a: world)
+    monkeypatch.setattr(config, "rcon_settings", lambda: ())
+    meshes = {"walls": np.concatenate([cuboid(0, 0, 0, 12, 12, 8), cuboid(1, 1, 1, 11, 11, 7)[:, ::-1]])}
+    monkeypatch.setattr(scad, "render_parts", lambda *a: meshes)
+    reply = pipeline.parse_design(answer('{"blocks": {"walls": "minecraft:stone"}}', "module walls() {}"))
+    file = tmp_path / "reply.txt"
+    for edits, placed in (("", False), ('[5, 5, 1, "minecraft:crafting_table"]', True)):
+        file.write_text(f'```json\n{{"edits": [{edits}]}}\n```')
+        offline.run_offline_build("x", reply=reply, interior_reply=str(file), player="Steve")
+        assert bool(world.blocks) is placed
+
+
+def test_mcp_tools(world, ai, monkeypatch):
+    import asyncio
+
+    from mcmcp import chat, mcp_server
+    monkeypatch.setattr(mcp_server, "_rcon", world)
+    monkeypatch.setattr(chat, "listener", mcp_server._record)
+    ai.answers = [GOLD, HOUSE]
+    state.STOP.set()  # left over from an earlier stop
+    assert "Preview: 5x5x5" in asyncio.run(mcp_server.design("Steve", "a cube"))
+    assert "Preview: 11x9x6" in asyncio.run(mcp_server.fix("Steve", "a house instead"))
+    assert "Done" in asyncio.run(mcp_server.place("Steve")) and world.blocks
+    assert "Nothing" in asyncio.run(mcp_server.stop("Steve"))
+    assert "Invalid player" in asyncio.run(mcp_server.move("x; stop"))

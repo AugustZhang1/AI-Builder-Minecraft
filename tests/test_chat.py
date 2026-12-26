@@ -37,6 +37,8 @@ def test_messages_fit_into_one_command(world):
     chat.send_message(world, "Steve", "é" * 2000)
     assert len(world.commands[0].encode()) < 1400
     json.loads(world.commands[0].split(" ", 2)[2])
+    chat.send_message(world, "Steve", "half an emoji: \ud83d")
+    assert "half an emoji" in world.said[-1]
 
 
 @pytest.fixture

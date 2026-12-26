@@ -13,7 +13,7 @@ from .placing import Filler, clear_preview, place_details, show_hologram
 from .rcon import Rcon
 from .replies import keeps
 from .settings import PROVIDER_NAMES, get_provider, get_review
-from .state import EDIT_CORNERS, PENDING_EDITS, STOP, PendingEdit, player_key
+from .state import EDIT_CORNERS, PREVIEWS, STOP, PendingEdit, player_key
 from .world import forceloaded, player_spot
 
 logger = logging.getLogger("mcmcp")
@@ -138,9 +138,9 @@ def run_edit(rcon: Rcon, player: str, changes: str) -> None:
         clear_preview(rcon, player)
         ghost_grid, ghost_palette = edit_ops.ghost_design(new_grid, new_palette, changed)
         _, cut = show_hologram(
-            rcon, player, ghost_grid, ghost_palette, edit_origin(box), "north", dim, inflate=EDIT_INFLATE
+            rcon, player, ghost_grid, ghost_palette, edit_origin(box), "north", dim, inflate=EDIT_INFLATE,
+            edit=PendingEdit(dim, box, snap.grid, snap.palette, new_grid, new_palette, changed),
         )
-        PENDING_EDITS[key] = PendingEdit(dim, box, snap.grid, snap.palette, new_grid, new_palette, changed)
         send(
             f"{count:,} blocks change (red glass = removed)"
             + ("; part of it is too far away to show" if cut else "")
@@ -172,8 +172,8 @@ def place_changes(
 def run_edit_place(rcon: Rcon, player: str) -> None:
     """!place on an !edit hologram: saves the undo, then places the changed blocks."""
     try:
-        key = player_key(player)
-        edit = PENDING_EDITS.get(key)
+        shown = PREVIEWS.get(player_key(player))
+        edit = shown.edit if shown is not None else None
         if edit is None:
             send_message(rcon, player, "No edit to place. Use !edit first.")
             return

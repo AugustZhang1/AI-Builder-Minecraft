@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import json
 import logging
-import math
 import re
 from typing import Any, NamedTuple
 
@@ -148,7 +147,7 @@ def parse_mix(raw: Any) -> dict[str, dict[str, float]]:
                 logger.warning("Dropping mix for %r: banned variant id %r", base_id, var_id)
                 valid = False
                 break
-            if isinstance(weight, bool) or not isinstance(weight, (int, float)) or weight <= 0 or not math.isfinite(weight):
+            if isinstance(weight, bool) or not isinstance(weight, (int, float)) or not 0 < weight < 1e9:
                 logger.warning("Dropping mix for %r: invalid weight %r for variant %r", base_id, weight, var_id)
                 valid = False
                 break

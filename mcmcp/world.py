@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from contextlib import contextmanager
+import logging
 import math
 import re
 
@@ -11,6 +12,8 @@ import numpy as np
 from . import build, config
 from .build import DetailBox
 from .rcon import Rcon
+
+logger = logging.getLogger("mcmcp")
 
 
 def parse_pos_reply(reply: str) -> tuple[float, float, float]:
@@ -217,10 +220,13 @@ def forceloaded(
     facing: str,
 ) -> Iterator[None]:
     """Keeps the chunks under a build loaded while the with block runs."""
-    for cmd in forceload_commands(dim, "add", grid_shape, origin, facing):
-        rcon.command(cmd)
     try:
+        for cmd in forceload_commands(dim, "add", grid_shape, origin, facing):
+            rcon.command(cmd)
         yield
     finally:
         for cmd in forceload_commands(dim, "remove", grid_shape, origin, facing):
-            rcon.command(cmd)
+            try:
+                rcon.command(cmd)
+            except Exception as e:  # the other rows are still released
+                logger.warning("Couldn't release chunks (%s): %s", cmd, e)

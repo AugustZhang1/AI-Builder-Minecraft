@@ -129,8 +129,8 @@ The steps below are for Linux. Windows works too for running it by hand (use
    - **Docker:** install Docker, let your user run it
      (`sudo usermod -aG docker $USER`, then log in again) and run
      `docker pull openscad/openscad:dev`. Nothing else to configure.
-   - **Native:** install a development snapshot so that `openscad` is on your `PATH`,
-     or set `MCMCP_OPENSCAD` to its full path.
+   - **Native:** install a development snapshot and set `MCMCP_OPENSCAD` (see step 5) to
+     the full path of its `openscad` program.
 
 4. **Install and log in to the AI CLI** as the user that will run the builder:
 
@@ -158,6 +158,7 @@ The steps below are for Linux. Windows works too for running it by hand (use
    | `MCMCP_SERVER_DIR` | The Minecraft server folder | `./server` |
    | `MCMCP_WORK_DIR` | Where build files and settings are saved | `./work` |
    | `MCMCP_OPENSCAD` | Path to a native OpenSCAD binary | unset: use Docker |
+   | `MCMCP_OPENSCAD_JOBS` | Parts rendered at the same time | 4 |
    | `HF_TOKEN` | Hugging Face token, needed for `!statue` from a picture | unset |
    | `MCMCP_STATUE_DIR` | Where statue meshes are saved | `./statues` |
    | `MCMCP_MODEL_DIR` | Where the face/eye detector models are downloaded | `./models` |

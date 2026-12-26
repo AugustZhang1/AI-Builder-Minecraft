@@ -44,6 +44,7 @@ OPENSCAD_CMD = [_openscad] if _openscad else [
     "docker", "run", "--rm", "-v", "{cwd}:/w", "-w", "/w", "openscad/openscad:dev", "openscad",
 ]
 OPENSCAD_TIMEOUT = 180  # seconds per part
+OPENSCAD_JOBS = int(os.environ.get("MCMCP_OPENSCAD_JOBS") or 4)  # parts rendered at the same time
 
 # Claude CLI (subscription).
 CLAUDE_MODEL = "claude-opus-5-6"

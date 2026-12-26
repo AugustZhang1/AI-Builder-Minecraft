@@ -9,6 +9,8 @@ WorkingDirectory=__MCMCP_DIR__
 Environment=MCMCP_SERVER_DIR=__SERVER_DIR__
 Environment=MCMCP_WORK_DIR=__MCMCP_DIR__/work
 Environment=MCMCP_OPENSCAD=__OPENSCAD__
+# A native OpenSCAD shares the CPU and memory caps below, so fewer at a time than the usual 4.
+Environment=MCMCP_OPENSCAD_JOBS=2
 Environment=PATH=__PATH__
 ExecStart=__MCMCP_DIR__/venv/bin/python -m mcmcp.main
 Restart=on-failure

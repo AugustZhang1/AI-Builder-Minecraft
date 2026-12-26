@@ -131,8 +131,8 @@ server. It takes a few minutes and uses a little of the user's Claude plan.
 MCMCP_SERVER_DIR=/path/to/server venv/bin/python -m mcmcp.main --once "a small stone watchtower" --ai claude
 ```
 
-It should end with `Folder: .../work/offline-...`, a folder holding `design.scad`,
-`blocks.json` and `preview.png`. Show the user `preview.png` if you can.
+It should end with a line `Folder: .../work/<date and time>-offline` and the timings. That
+folder holds `design.scad`, `blocks.json` and `preview.png`. Show the user `preview.png` if you can.
 
 ## 7. Choose how to run it
 

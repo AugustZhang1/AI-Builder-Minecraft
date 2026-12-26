@@ -164,11 +164,13 @@ class Scaffold:
         if not self.columns:
             return
         sx, sy, sz = self.shape
-        for z in range(sz - 1, -1, -self.layers):
-            low = max(0, z - self.layers + 1)
+        for z in range(sz - 1, 0, -self.layers):
+            low = max(1, z - self.layers + 1)
             for x1, y1, x2, y2 in ((-1, -1, sx, -1), (-1, sy, sx, sy), (-1, -1, -1, sy), (sx, -1, sx, sy)):
                 self._fill((x1, y1, low, x2, y2, z), "minecraft:air", "minecraft:scaffolding")
             time.sleep(SCAFFOLD_LAYER_SECONDS)
+        for x, y in self.columns:  # the ground layer was not checked: there may be scaffolding of a player
+            self._fill((x, y, 0, x, y, 0), "minecraft:air", "minecraft:scaffolding")
 
 
 def tiles(boxes: list[build.Box]) -> list[build.Box]:

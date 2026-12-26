@@ -129,9 +129,10 @@ def test_schematics_hold_the_blocks(tmp_path):
     grid = np.zeros((3, 4, 5), dtype=np.uint8)
     grid[1, 2, 3] = 1
     count = schem.write_schem(tmp_path / "x.schem", grid, ["minecraft:air", "minecraft:stone"],
-                              [(0, 0, 0, 1, 0, 0, "minecraft:oak_stairs[facing=north,half=top]")])
+                              [(0, 0, 0, 1, 0, 0, "minecraft:oak_stairs[facing=north,half=top]"),
+                               (0, 1, 0, 0, 1, 0, "minecraft:lantern[hanging=true]")])
     data = gzip.decompress((tmp_path / "x.schem").read_bytes())
-    assert count == 3
+    assert count == 4 and b"minecraft:lantern[hanging=true]" in data
     assert b"minecraft:oak_stairs[facing=north,half=top]" in data and b"minecraft:stone" in data
 
 

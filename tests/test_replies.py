@@ -65,6 +65,13 @@ def test_a_carpet_of_a_big_room_is_kept():
     assert replies.parse_details([[0, 0, 1, 15, 15, 1, "minecraft:red_carpet"]])
 
 
+def test_mixes_drop_only_the_bad_ones():
+    good = {"minecraft:stone": 6, "minecraft:andesite": 2.5}
+    raw = {"minecraft:stone": good, "minecraft:dirt": {"minecraft:dirt": 10**400}, "minecraft:clay": {"minecraft:clay": -1},
+           "minecraft:oak_planks": {"minecraft:sand": 1}, "bad": good, "minecraft:tuff": 3}
+    assert replies.parse_mix(raw) == {"minecraft:stone": good}
+
+
 def test_keep_and_pick():
     assert replies.keeps("KEEP") and not replies.keeps("I would keep the roof")
     assert replies.picked("PICK B") == 1 and replies.picked("pick: **A**") == 0

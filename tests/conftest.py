@@ -17,6 +17,7 @@ for _name in ("WORK", "SERVER", "STATUE", "MODEL"):
     os.environ[f"MCMCP_{_name}_DIR"] = str(_TEMP / _name.lower())
 
 from mcmcp import chat, commands, config, state  # noqa: E402
+from mcmcp.rcon import RconError  # noqa: E402
 
 GROUND = -61  # the y of the pretend world's grass; players stand on it
 
@@ -32,6 +33,7 @@ class World:
         self.commands: list[str] = []
         self.said: list[str] = []
         self.unknown: set[str] = set()  # block ids this server doesn't have
+        self.fail = ""  # a command with this text gets no reply
         self.pos, self.yaw, self.dim = (0.5, float(GROUND + 1), 0.5), 0.0, "minecraft:overworld"
 
     def block(self, x: int, y: int, z: int) -> str:
@@ -40,6 +42,8 @@ class World:
     def command(self, cmd: str) -> str:
         assert len(cmd.encode("utf-8")) <= 1400, "too long for one RCON packet"
         self.commands.append(cmd)
+        if self.fail and self.fail in cmd:
+            raise RconError("no reply from the server")
         body = re.sub(r"^execute in \S+ (?:run )?", "", cmd)
         word = body.split()[0]
         return getattr(self, f"_{word}", lambda body: "")(body)
@@ -114,7 +118,7 @@ def world() -> World:
 @pytest.fixture(autouse=True)
 def clean(tmp_path, monkeypatch):
     """Every test starts with nothing remembered, its own folders, and no waiting."""
-    for memory in (state.LAST_DESIGNS, state.LAST_SOURCES, state.PREVIEWS, state.PENDING_EDITS, state.EDIT_CORNERS):
+    for memory in (state.LAST_DESIGNS, state.LAST_SOURCES, state.PREVIEWS, state.EDIT_CORNERS):
         memory.clear()
     state.STOP.clear()
     monkeypatch.setattr(config, "WORK_DIR", tmp_path / "work")
@@ -123,6 +127,8 @@ def clean(tmp_path, monkeypatch):
     monkeypatch.setattr(config, "OPS_FILE", tmp_path / "ops.json")
     monkeypatch.setattr(config, "BLOCKS_PER_SECOND", 10**9)
     monkeypatch.setattr(config, "MIN_COMMAND_DELAY", 0.0)
+    monkeypatch.setattr(config, "STATUE_DIR", tmp_path / "statues")
+    monkeypatch.setattr(config, "STATUE_EYES", False)  # its models would be downloaded
     monkeypatch.setattr(chat, "listener", None)
     config.OPS_FILE.write_text('[{"name": "Steve"}]')
 
