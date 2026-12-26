@@ -144,3 +144,52 @@ def test_varints(value):
         if byte < 128:
             break
     assert number == value and data[i + 1 :] == b"\x05"
+
+
+@pytest.mark.parametrize("k", [2, 3, 8])
+def test_sprites_with_flat_areas(k):
+    face = np.full((32, 32, 3), 255, np.uint8)
+    face[4:28, 4:28] = 250, 210, 60
+    face[10:14, 9:12] = face[10:14, 20:23] = face[20:23, 9:23] = 20
+    flag = np.repeat(np.array([[200, 40, 40], [255, 255, 255]] * 8, np.uint8), 24, axis=0).reshape(16, 24, 3)
+    for small, kinds in ((face, ("PNG", "JPEG")), (flag, ("PNG",))):
+        h, w = small.shape[:2]
+        big = Image.fromarray(small).resize((w * k, h * k), Image.Resampling.NEAREST)
+        for kind in kinds:
+            assert pixelart.native_image(png(big, kind, quality=90), 512).size == (w, h), kind
+
+
+def with_material(**options):
+    from trimesh.visual import TextureVisuals
+    from trimesh.visual.material import PBRMaterial
+
+    ball = trimesh.creation.icosphere(2)
+    ball.visual = TextureVisuals(uv=np.zeros((len(ball.vertices), 2)), material=PBRMaterial(**options))
+    return ball
+
+
+BLUE = {"baseColorTexture": Image.new("RGBA", (8, 8), (0, 0, 255, 100))}
+
+
+@pytest.mark.parametrize("options, block", [
+    ({"metallicFactor": 0.5}, "white_concrete"),
+    ({**BLUE, "alphaMode": "BLEND"}, "blue"),
+    ({**BLUE, "alphaMode": "MASK", "alphaCutoff": 0.3}, "blue"),
+    ({**BLUE, "alphaMode": "MASK"}, None),
+    (BLUE, "blue"),
+])
+def test_statue_materials(tmp_path, options, block):
+    file = glb(tmp_path / "ball.glb", with_material(**options))
+    if block is None:
+        with pytest.raises(build.BuildError, match="see-through"):
+            statue_grid.glb_to_grid(file, (64, 64, 64), 20)
+    else:
+        _, palette = statue_grid.glb_to_grid(file, (64, 64, 64), 20)
+        assert len(palette) == 2 and block in palette[1]
+
+
+def test_vertex_colours_do_not_make_a_statue_see_through(tmp_path):
+    ball = trimesh.creation.icosphere(2)
+    ball.visual.vertex_colors = np.tile([200, 30, 30, 0], (len(ball.vertices), 1))
+    _, palette = statue_grid.glb_to_grid(glb(tmp_path / "ball.glb", ball), (64, 64, 64), 20)
+    assert len(palette) == 2 and "red" in palette[1]

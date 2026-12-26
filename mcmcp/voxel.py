@@ -5,13 +5,15 @@ solid if its centre lies between an entry and an exit. That needs one line per c
 ray per cell, uses 64-bit floats, and decides points on a shared edge the same way for both of its
 triangles, so a closed mesh never leaks.
 
-Two rules on top of "the centre is inside" keep what the design asks for:
+Three rules on top of "the centre is inside" keep what the design asks for:
 - A face exactly on block centres (a 3-wide box centred on a block edge has two) counts as solid on the
   side away from the design's middle and as air on the other. So a box keeps its size and a 1-block wall
   does not vanish, both sides of a design match, and a box right on its middle grows by a block instead
   of losing one. A curved surface that only touches a centre adds no single-block nub.
-- Walls, plates and rods between half a block and a block thick that pass between the centres are kept
-  as one block instead of vanishing or getting holes (see lost_cells).
+- Walls and plates at least half a block thick, and rods at least 0.8 thick, that pass between the centres
+  are kept as one block instead of vanishing or getting holes (see lost_cells). Only a slanted rod about a
+  block thick can still have a gap.
+- A column that a face the wrong way round leaves open is filled between every other pair of crossings.
 """
 from __future__ import annotations
 
@@ -20,7 +22,8 @@ from scipy import ndimage
 
 NUDGE = 1e-3         # how far the sample points sit from the exact centres, so that no face goes through them
 NUB = 0.4            # a surface that touches a centre must also reach this far to both sides, or it is a nub
-MIN_THICK = 0.5      # thinnest wall or rod (blocks) that is kept when it passes between the centres
+MIN_THICK = 0.5      # shortest way through a wall or rod (blocks) that is kept when it passes between the centres
+MAX_LOST = 1.42      # a round rod up to 1.41 thick can pass between four centres
 CHUNK = 2_000_000    # candidate (triangle, column) pairs tested at once: caps the memory
 
 FULL = np.ones((3, 3, 3), dtype=bool)
@@ -83,16 +86,24 @@ class Columns:
         step = np.concatenate(steps) if steps else np.zeros(0, dtype=np.int64)
         order = np.lexsort((z, col))
         self.col, self.z, self.step = col[order], z[order], step[order]
+        self._close()
+
+    def _close(self) -> None:
+        """Makes the steps of every column add up to 0. Where they don't, a face is the wrong way round or
+        missing: its crossings then count as in, out, in, out... and an odd last one not at all."""
+        if len(self.col) == 0:
+            return
+        starts = np.flatnonzero(np.append(True, self.col[1:] != self.col[:-1]))
+        counts = np.diff(np.append(starts, len(self.col)))
+        wrong = np.repeat(np.add.reduceat(self.step, starts) != 0, counts)
+        if wrong.any():
+            place = np.arange(len(self.col)) - np.repeat(starts, counts)  # 0, 1, 2... in each column
+            alone = (place % 2 == 0) & (place == np.repeat(counts, counts) - 1)
+            self.step = np.where(wrong, np.where(alone, 0, 1 - 2 * (place % 2)), self.step)
 
     def _depth(self) -> np.ndarray:
         """How many solids each point just above a crossing is inside of (0 = outside)."""
-        total = np.cumsum(self.step)
-        if len(total) == 0:
-            return total
-        first = np.ones(len(total), dtype=bool)
-        first[1:] = self.col[1:] != self.col[:-1]
-        before = (total - self.step)[first]  # not 0 if a mesh with holes left a column open
-        return total - np.repeat(before, np.diff(np.append(np.nonzero(first)[0], len(total))))
+        return np.cumsum(self.step)
 
     def fill(self, zs: np.ndarray) -> np.ndarray:
         """Whether each point xs x ys x zs is inside, as a bool array of that shape."""
@@ -122,13 +133,6 @@ class Columns:
         prev = np.zeros_like(depth)
         prev[1:] = np.where(self.col[1:] == self.col[:-1], depth[:-1], 0)
         enter, leave = (prev == 0) & (depth != 0), (prev != 0) & (depth == 0)
-        if enter.sum() != leave.sum():  # an open mesh: drop the columns that never close
-            closed = np.bincount(self.col[enter], minlength=1) if enter.any() else np.zeros(1, dtype=int)
-            opened = np.bincount(self.col[leave], minlength=len(closed)) if leave.any() else np.zeros(len(closed), dtype=int)
-            size = max(len(closed), len(opened))
-            same = np.pad(closed, (0, size - len(closed))) == np.pad(opened, (0, size - len(opened)))
-            enter &= same[self.col]
-            leave &= same[self.col]
         return self.col[enter], self.z[enter], self.z[leave]
 
 
@@ -191,45 +195,52 @@ def _drop_nubs(solid: np.ndarray, tris: np.ndarray, cols: Columns, samples: tupl
 def lost_cells(tris: np.ndarray, solid: np.ndarray, lo: np.ndarray, mid: np.ndarray,
                min_thick: float = MIN_THICK) -> np.ndarray:
     """Cells to add to solid (from solid_cells) for walls, plates and rods that pass between the cell
-    centres. Lines at quarter blocks run through the mesh along all three axes; a stretch of it that is at
-    least min_thick long and holds no cell centre is lost, and the cell with most of it is kept.
-    Only whole features count: the edges of a solid shape also give short stretches, but those cells all
-    touch the shape's own blocks."""
+    centres. Lines at quarter blocks run through the mesh along all three axes; a stretch of it that is
+    min_thick to MAX_LOST long and has no solid cell on its way is lost, and the cell with most of it is kept.
+    Only whole features and the gaps in them count: the edges of a solid shape also give short stretches,
+    but those cells all touch the same blocks of the shape."""
     shape = np.array(solid.shape)
     keep = np.zeros(solid.shape, dtype=bool)
     dropped = np.zeros(solid.shape, dtype=bool)
     for axis in range(3):
         a, b = (axis + 1) % 3, (axis + 2) % 3
         turned = tris[:, :, [a, b, axis]]  # a cyclic change of axes keeps the triangles' orientation
-        centres = samples(int(lo[axis]), int(lo[axis] + shape[axis]), mid[axis])
+        # How many solid cells there are before each cell, along the axis: (a, b, axis + 1).
+        before = np.zeros((shape[a], shape[b], shape[axis] + 1), dtype=np.int32)
+        np.cumsum(solid.transpose(a, b, axis), axis=2, out=before[:, :, 1:])
         for offset in (0.25, 0.75):  # both lines of a cell together meet every rod along a or b
             us, vs = (samples(int(lo[d]), int(lo[d] + shape[d]), mid[d], offset) for d in (a, b))
             col, z0, z1 = Columns(turned, us, vs).intervals()
-            lost = (z1 - z0 >= min_thick - NUDGE) & (
-                np.searchsorted(centres, z0, "right") == np.searchsorted(centres, z1, "right"))
-            if not lost.any():
-                continue
-            col, z0, z1 = col[lost], z0[lost], z1[lost]
-            first = np.floor(z0 + NUDGE).astype(int)
-            last = np.maximum(np.ceil(z1 - NUDGE).astype(int) - 1, first)
+            short = (z1 - z0 >= min_thick - NUDGE) & (z1 - z0 <= MAX_LOST)
+            col, z0, z1 = col[short], z0[short] - lo[axis], z1[short] - lo[axis]
+            first = np.clip(np.floor(z0 + NUDGE).astype(int), 0, shape[axis] - 1)
+            last = np.clip(np.ceil(z1 - NUDGE).astype(int) - 1, first, shape[axis] - 1)
+            i, j = np.divmod(col, len(vs))
+            lost = before[i, j, last + 1] == before[i, j, first]
+            i, j, z0, z1, first, last = (v[lost] for v in (i, j, z0, z1, first, last))
             edge = first + 1.0  # the block border inside the stretch, if it has one
-            low, high = np.where(last > first, edge - z0, 1.0), np.where(last > first, z1 - edge, 0.0)
+            low, high = edge - z0, z1 - edge
             tie = np.abs(low - high) <= NUDGE  # goes to the side away from the middle, like in solid_cells
-            pick = np.where(np.where(tie, edge <= mid[axis], low > high), first, last)
-            other = np.where(pick == first, last, first)
-            cell = np.zeros((len(col), 3), dtype=int)
-            cell[:, a], cell[:, b] = np.divmod(col, len(vs))
-            for value, mask in ((pick, keep), (other, dropped)):
-                cell[:, axis] = value - int(lo[axis])
-                ok = (cell[:, axis] >= 0) & (cell[:, axis] < shape[axis])
-                if mask is dropped:
-                    ok &= other != pick
-                mask[tuple(cell[ok].T)] = True
+            pick = np.where(np.where(tie, edge + lo[axis] <= mid[axis], low > high), first, last)
+            pick = np.where(last - first == 1, pick, (first + last) // 2)  # one cell, or three with a full one
+            cell = np.zeros((len(i), 3), dtype=int)
+            cell[:, a], cell[:, b] = i, j
+            for value, chosen, mask in ((pick, slice(None), keep), (first, first != pick, dropped), (last, last != pick, dropped)):
+                cell[:, axis] = value
+                mask[tuple(cell[chosen].T)] = True
     keep &= ~dropped & ~solid
-    if keep.any() and solid.any():  # only the groups with a cell that stands clear of the part's own blocks
+    if keep.any() and solid.any():
+        # Only the groups with a cell that stands clear of the part's own blocks, and those that join two
+        # pieces of it (a slanted rod passes some of the centres).
         labels, n = ndimage.label(keep, structure=FULL)
-        clear = np.zeros(n + 1, dtype=bool)
-        clear[labels[keep & ~ndimage.binary_dilation(solid, structure=FULL)]] = True
-        clear[0] = False
-        keep = clear[labels]
+        pieces, _ = ndimage.label(solid, structure=FULL)
+        highest = ndimage.maximum_filter(pieces, footprint=FULL)
+        lowest = ndimage.minimum_filter(np.where(solid, pieces, np.iinfo(pieces.dtype).max), footprint=FULL)
+        group = labels[keep]
+        high, low = np.zeros(n + 1, dtype=np.int64), np.full(n + 1, np.iinfo(np.int64).max)
+        np.maximum.at(high, group, highest[keep])
+        np.minimum.at(low, group, lowest[keep])
+        whole = (high > 0) & (low < high)
+        whole[group[highest[keep] == 0]] = True
+        keep = keep & whole[labels]
     return keep

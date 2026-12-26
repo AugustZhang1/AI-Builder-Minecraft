@@ -1,5 +1,6 @@
 import numpy as np
 import pytest
+from scipy import ndimage
 import trimesh
 
 from conftest import cuboid
@@ -87,3 +88,50 @@ def test_too_big_designs_are_scaled_to_fit():
     assert scale == pytest.approx(0.5)
     grid, _, _ = build.voxelize(meshes, {"p": "minecraft:stone"}, scale)
     assert grid.shape == (50, 5, 5)
+
+
+def rod(thick: float, turn=(0, 0, 0), at=(0, 0, 0), sections=32) -> np.ndarray:
+    mesh = trimesh.creation.cylinder(thick / 2, 20, sections=sections)
+    mesh.apply_translation((0, 0, 10))
+    mesh.apply_transform(trimesh.transformations.euler_matrix(*turn))
+    return np.array(mesh.triangles) + at
+
+
+def test_round_poles_of_every_width_stay():
+    floor = cuboid(-10, -10, 0, 10, 10, 2)
+    for tenths in range(8, 21):
+        grid, _ = blocks_of(floor, rod(tenths / 10, at=(0, 0, 2)))
+        assert grid[:, :, 2:].any(axis=(0, 1)).sum() == 20, tenths
+        lying, _ = blocks_of(rod(tenths / 10, (np.pi / 2, 0, 0)))
+        assert lying.any(axis=(0, 2)).sum() == 20, tenths
+
+
+def test_slanted_rods_have_no_gaps():
+    rng = np.random.default_rng(3)
+    for thick in (1.4, 1.7, 2):
+        for _ in range(12):
+            grid = build.voxelize({"rod": rod(thick, (0, *rng.uniform(0, 3, 2)))}, {"rod": "minecraft:stone"}, 1.0)[0]
+            pieces = ndimage.label(grid, structure=np.ones((3, 3, 3)))[1]
+            assert pieces == 1 and max(grid.shape) >= 11, thick
+    for sections in (12, 16):
+        grid, _ = blocks_of(rod(1, (0, np.pi / 4, 0), sections=sections))
+        assert grid.any(axis=(0, 1)).all() and grid.shape[2] >= 13
+
+
+def test_a_face_the_wrong_way_round_changes_nothing():
+    corners = np.array([[0, 0, 0], [20, 0, 0], [20, 20, 0], [0, 20, 0], [10, 10, 10]], dtype=float)
+    faces = np.array([[0, 2, 1], [0, 3, 2], [0, 1, 4], [1, 2, 4], [2, 3, 4], [3, 0, 4]])
+    right, _ = blocks_of(corners[faces])
+    assert right.sum() > 1200 and right[:, :, -1].sum() <= 4
+    for i in range(len(faces)):
+        wrong = faces.copy()
+        wrong[i] = wrong[i][::-1]
+        assert (blocks_of(corners[wrong])[0] == right).mean() > 0.99, i
+
+
+def test_an_open_mesh_does_not_run_over():
+    box = cuboid(0, 0, 0, 10, 10, 10)
+    sealed, _ = blocks_of(box)
+    for i in range(len(box)):
+        grid, _ = blocks_of(np.delete(box, i, axis=0), cuboid(-5, 0, 0, -1, 10, 20))
+        assert not grid[5:, :, 10:].any() and grid[5:, :, :10].sum() <= sealed.sum()

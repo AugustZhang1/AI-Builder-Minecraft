@@ -15,14 +15,15 @@ class PixelArtError(Exception):
     pass
 
 
-def _colour_steps(arr: np.ndarray) -> list[np.ndarray]:
-    """How much the colour changes from each row to the next, and from each column to the next."""
-    rgba = arr.astype(np.int16)
-    return [np.abs(np.diff(rgba, axis=axis)).sum(axis=(1 - axis, 2)).astype(np.float64) for axis in (0, 1)]
+def _steps(arr: np.ndarray) -> list[np.ndarray]:
+    """How much the brightness and opacity change from each row to the next, and from each column to the
+    next. Not the colour itself: JPEG often stores that in cells of 2 pixels, also for a photo."""
+    light = np.stack([arr[..., :3] @ np.array([0.299, 0.587, 0.114]), arr[..., 3]], axis=2)
+    return [np.abs(np.diff(light, axis=axis)).sum(axis=(1 - axis, 2)) for axis in (0, 1)]
 
 
 def _steps_at_borders(steps: np.ndarray, k: int) -> bool:
-    """Whether the colour changes at the borders of k-pixel cells and hardly inside them, as in an
+    """Whether the picture changes at the borders of k-pixel cells and hardly inside them, as in an
     enlarged sprite; in a photo it changes everywhere."""
     borders = steps[k - 1 :: k]
     inside = (steps.sum() - borders.sum()) / max(1, len(steps) - len(borders))
@@ -63,7 +64,7 @@ def native_image(image_bytes: bytes, max_side: int) -> Image.Image:
 
     # Sprite detection on the untrimmed image: the largest cell size that divides it into even cells. The
     # sprite keeps at least 8 pixels on its shorter side, so flat-colour images are not collapsed.
-    steps = _colour_steps(arr)
+    steps = _steps(arr)
     for k in range(min(64, h // 8, w // 8), 1, -1):
         if h % k or w % k or not all(_steps_at_borders(d, k) for d in steps):
             continue

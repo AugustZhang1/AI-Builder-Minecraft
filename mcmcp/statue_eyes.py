@@ -25,6 +25,8 @@ MODELS: dict[str, tuple[str, str, float]] = {
     "eye": ("deepghs/anime_eye_detection", "eye_detect_v1.0_s", 0.3),
 }
 
+MIN_ALPHA = 25  # opacity (of 255) from which a see-through surface is built
+
 _SESSION_CACHE: dict[str, Any] = {}
 
 
@@ -42,13 +44,14 @@ def _has_color(mesh: trimesh.Trimesh) -> bool:
 
 
 def surface_colours(mesh: trimesh.Trimesh, tri: np.ndarray, bary: np.ndarray) -> np.ndarray | None:
-    """The colour (n, 4: sRGB and opacity) of points on a mesh, given as triangle numbers and barycentric
-    coordinates: its texture, material colour or blended vertex colours. None if the mesh has none."""
+    """The colour (n, 4: sRGB and opacity, 0 = left out) of points on a mesh, given as triangle numbers and
+    barycentric coordinates: its texture, material colour or blended vertex colours. None if the mesh has none."""
     if not _has_color(mesh):
         return None
     if mesh.visual.kind != "texture":
         corners = np.asarray(mesh.visual.vertex_colors)[mesh.faces[tri]].astype(np.float32)
         rgba = np.einsum("ij,ijk->ik", bary, corners)
+        rgba[:, 3] = 255  # only a material can make a mesh see-through
         return np.clip(np.rint(rgba), 0, 255).astype(np.uint8)
 
     material, texture = mesh.visual.material, _texture(mesh)
@@ -63,13 +66,20 @@ def surface_colours(mesh: trimesh.Trimesh, tri: np.ndarray, bary: np.ndarray) ->
         rgba = pixels[row, col]
     factor = getattr(material, "baseColorFactor", None)
     if factor is None and texture is None:
+        if isinstance(material, trimesh.visual.material.PBRMaterial):
+            return None  # its main_color would be a placeholder grey
         factor = getattr(material, "main_color", None)
     if factor is not None and np.any(np.asarray(factor) != 255):  # glTF: a factor on the linear colour
         light = colours.srgb_to_linear(rgba[:, :3]) * (np.asarray(factor, dtype=np.float64)[:3] / 255)
         rgba = np.column_stack([np.rint(colours.linear_to_srgb(light)), rgba[:, 3]]).astype(np.uint8)
-    if str(getattr(material, "alphaMode", None) or "OPAQUE").upper() == "OPAQUE":
-        rgba = rgba.copy()
-        rgba[:, 3] = 255
+    mode = str(getattr(material, "alphaMode", None) or "OPAQUE").upper()
+    if mode == "MASK":  # all or nothing, at the file's own limit
+        cutoff = getattr(material, "alphaCutoff", None)
+        least = 255 * (0.5 if cutoff is None else float(cutoff))
+    else:  # glass and veils are built too, only what is hardly there isn't
+        least = MIN_ALPHA if mode == "BLEND" else 0
+    rgba = rgba.copy()
+    rgba[:, 3] = np.where(rgba[:, 3] >= least, 255, 0)
     return rgba
 
 

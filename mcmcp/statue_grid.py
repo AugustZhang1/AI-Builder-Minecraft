@@ -113,7 +113,7 @@ def glb_to_grid(
     - One uniform scale: `height` blocks tall (default config.STATUE_HEIGHT), capped by limits.
     - Every bit of surface becomes a block, then enclosed space is filled, so thin open
       surfaces (cloth, ribbons, staffs) and meshes that aren't watertight still come out solid.
-      See-through parts of a texture (hair, lace) are left out.
+      Fully see-through parts of a texture (around hair, lace) are left out; glass is built.
     - Each block gets the closest block colour to the average of the surface in it. Blocks that nobody can
       see are all the most common block, which places much faster.
       A mesh without texture or colours is all white concrete.
@@ -136,7 +136,7 @@ def glb_to_grid(
         coloured |= rgba is not None
         if rgba is None:
             rgba = np.full((len(tri), 4), 255, np.uint8)
-        seen = rgba[:, 3] >= 128
+        seen = rgba[:, 3] > 0
         points.append(np.einsum("ij,ijk->ik", bary[seen], part.triangles[tri[seen]]))
         rgb.append(rgba[seen, :3])
         areas.append(area[seen])

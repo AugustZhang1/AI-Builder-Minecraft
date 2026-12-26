@@ -75,8 +75,9 @@ merge the grid into /fill boxes  -->  RCON, rate-limited, with progress in chat
   enclosed rooms stay empty and a 1-block wall gives exactly one layer. One vertical line
   per column of blocks is crossed with the triangles, which is exact and fast.
 - A face that lies exactly on block centres counts as solid on the outer side only, so a
-  part keeps its size wherever it sits, and both sides of a design match. Walls and rods
-  half a block to a block thick are kept as one block instead of vanishing.
+  part keeps its size wherever it sits, and both sides of a design match. Walls at
+  least half a block thick, and rods at least 0.8 thick, are kept as one block instead of
+  vanishing.
 - Later parts override earlier ones (glass and trim override walls).
 - Stairs and slabs are added on sloped surfaces to smooth them.
 - A design larger than the world limits is scaled down to fit.

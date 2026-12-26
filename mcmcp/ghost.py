@@ -102,7 +102,10 @@ def ghost_boxes(grid: np.ndarray, max_entities: int) -> tuple[int, list[build.Bo
     while True:
         coarse = coarsen(grid, k)
         hidden = (coarse > 0) & ~build.exposed(coarse > 0)
-        found = min((_merged(coarse, hidden, axes) for axes in permutations(range(3))), key=len)
+        orders = permutations(range(3))
+        found = _merged(coarse, hidden, next(orders))
+        if len(found) <= 3 * max_entities:  # with far more, no other order gets below it either
+            found = min((found, *(_merged(coarse, hidden, axes) for axes in orders)), key=len)
         if len(found) <= max_entities or max(coarse.shape) == 1:
             break
         k += 1
